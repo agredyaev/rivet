@@ -78,7 +78,7 @@ Rivet reads the anonymized conversation identifier from the client-provided `par
 
 Offsets default to zero. `limit` defaults to 2 MiB and applies separately to each stream; a supplied limit must be positive and at most 2 MiB. `send_process_input` accepts at most 4 MiB of UTF-8 text per call and uses the 2-minute default timeout for the stdin write. Interactive processes use pipes rather than a terminal/PTY.
 
-Process state exists only while the Rivet server is running. The server accepts at most 20 running managed children. The registry retains 32 fixed slots. When all 32 are occupied, the oldest completed process is evicted; running entries are never evicted. Only processes started through Rivet consume registry slots; descendants created by those processes are not counted.
+Process state exists only while the Rivet server is running. The server accepts at most 20 running managed children. The registry retains 128 fixed slots. When all 128 are occupied, the oldest completed process is evicted; running entries are never evicted. Only processes started through Rivet consume registry slots; descendants created by those processes are not counted.
 
 `stop_process` terminates the whole process group and returns after the process reaches completed state. Server shutdown applies the same process-group termination semantics to every running slot.
 

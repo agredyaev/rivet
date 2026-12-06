@@ -980,6 +980,55 @@ mod tests {
     }
 
     #[test]
+    fn retention_capacity_preserves_live_limit_and_evicts_only_completed() {
+        let state = process_state_new(1, 1);
+        let session = EMPTY_SESSION_ID;
+        let mut live = [(ProcessId(0), 0); MAX_RUNNING_PROCESSES];
+        for entry in &mut live {
+            *entry = reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session)
+                .unwrap();
+        }
+        assert!(
+            reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session,)
+                .is_err()
+        );
+        let (oldest, oldest_slot) = live[0];
+        complete_process(&state, oldest, oldest_slot, 0).unwrap();
+        for _ in MAX_RUNNING_PROCESSES..PROCESS_SLOTS {
+            let (id, slot) =
+                reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session)
+                    .unwrap();
+            complete_process(&state, id, slot, 0).unwrap();
+        }
+        {
+            let arrays = state.arrays.lock().unwrap();
+            assert_eq!(
+                arrays.process_id.iter().filter(|id| **id != 0).count(),
+                PROCESS_SLOTS
+            );
+            assert_eq!(process_running_count(&arrays), MAX_RUNNING_PROCESSES - 1);
+            assert_eq!(oldest_completed_slot(&arrays), Some(oldest_slot));
+        }
+        let (new_id, slot) =
+            reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session).unwrap();
+        assert_eq!(slot, oldest_slot);
+        {
+            let arrays = state.arrays.lock().unwrap();
+            assert!(process_slot(&arrays, oldest.0).is_none());
+            assert_eq!(process_slot(&arrays, new_id.0), Some(slot));
+            assert_eq!(process_running_count(&arrays), MAX_RUNNING_PROCESSES);
+            for (id, slot) in live.into_iter().skip(1) {
+                assert_eq!(process_slot(&arrays, id.0), Some(slot));
+                assert!(process_is_running(&arrays, slot));
+            }
+        }
+        assert!(
+            reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session,)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn process_state_is_derived_from_id_and_result() {
         let mut arrays = process_arrays_new();
 
