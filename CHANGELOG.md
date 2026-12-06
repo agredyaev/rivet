@@ -2,6 +2,27 @@
 
 This file records released versions. Historical entries describe those versions; see the README and `docs/` for the current source's interface.
 
+## [1.11.0](https://github.com/agredyaev/rivet/compare/v1.10.0...v1.11.0) (2026-12-06)
+
+
+### Features
+
+* **process:** correlate managed processes with MCP sessions ([b8f9cf4](https://github.com/agredyaev/rivet/commit/b8f9cf4890f5e73f2e15d2116c764a49379dcef4))
+* **process:** increase retention capacity to 128 slots ([1e733da](https://github.com/agredyaev/rivet/commit/1e733da463c9578a91baff429f27aa45dfbac41f))
+* **process:** track originating MCP sessions and update dependencies ([32762b0](https://github.com/agredyaev/rivet/commit/32762b0f4a02a436e5107e30817de73b85327709))
+
+
+### Bug Fixes
+
+* **runtime:** bound process lifecycle and tunnel admission ([12785eb](https://github.com/agredyaev/rivet/commit/12785eb0293ac298e2d14ec9586fb901e17ab077))
+* **security:** confine Git metadata and project context storage ([89b04c5](https://github.com/agredyaev/rivet/commit/89b04c59daeedb85e6bbb6c59a01ecbd38117326))
+
+
+### Performance Improvements
+
+* **filesystem:** reduce allocations in bounded reads and SHA checks ([67d5bad](https://github.com/agredyaev/rivet/commit/67d5bad02222f72e7f5b29cf619b63f174e087e4))
+* **process:** allocate output buffers on demand ([d37c4ad](https://github.com/agredyaev/rivet/commit/d37c4adac5e74804537a1d095e81257a5741f074))
+
 ## [1.10.0](https://github.com/agredyaev/rivet/compare/v1.9.0...v1.10.0) (2026-11-16)
 
 
