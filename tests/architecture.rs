@@ -73,6 +73,7 @@ fn process_runtime_is_flat_soa_with_free_passes() {
     for field in [
         "process_id:",
         "process_command:",
+        "process_session_id:",
         "process_pgid:",
         "process_time_ns:",
         "process_result:",

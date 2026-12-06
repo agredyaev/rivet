@@ -5,7 +5,7 @@
 
 Rivet connects ChatGPT to one local workspace through OpenAI Secure MCP Tunnel over outbound HTTPS. It exposes filesystem tools and explicitly selected executables. Child commands always run inside the native OS sandbox.
 
-Rivet does not listen on a network port.
+Rivet does not listen on a network port. `list_processes` includes the originating ChatGPT session ID for each retained process and the current caller's session ID when the client supplies them.
 
 `project_context` reads a persisted generation for one explicit project directory inside the workspace. `project_checkpoint` writes the next immutable generation for that same project from a complete snapshot. Separate projects under one Rivet workspace keep separate context histories. Rivet returns context only from `project_context`; it does not prepend context to other requests.
 

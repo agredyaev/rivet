@@ -37,13 +37,15 @@ The child is already registered in the fixed process table before the response i
 
 ## Processes
 
-`list_processes` is the single process-state API. It takes no arguments and returns `running` and `completed` arrays. Captured text is never included in this snapshot:
+`list_processes` is the single process-state API. It takes no arguments and returns `current_session_id` and the `running` and `completed` arrays. Captured text is never included in this snapshot:
 
 ```json
 {
+  "current_session_id": "chat-a",
   "running": [
     {
       "process_id": 123,
+      "session_id": "chat-a",
       "command": "cargo",
       "duration_ms": 820,
       "stdout_bytes": 0,
@@ -54,6 +56,7 @@ The child is already registered in the fixed process table before the response i
   "completed": [
     {
       "process_id": 122,
+      "session_id": "chat-b",
       "command": "rg",
       "duration_ms": 64,
       "exit_code": 0,
@@ -67,7 +70,9 @@ The child is already registered in the fixed process table before the response i
 }
 ```
 
-Rows include process IDs, command names, duration, status, and stdout/stderr byte counts. Read text only with `read_process_output`. There is no completion cursor, ready queue, long-poll parameter, or per-process status wait API.
+Rows include process IDs, originating session IDs, command names, duration, status, and stdout/stderr byte counts. Read text only with `read_process_output`. There is no completion cursor, ready queue, long-poll parameter, or per-process status wait API.
+
+Rivet reads the anonymized conversation identifier from the client-provided `params._meta["openai/session"]` on each tool call. All successful submissions in a batch share the originating identifier. The identifier stays with a process until eviction; `current_session_id` describes the caller, not the process owner. Missing, non-string, empty, or longer-than-256-byte identifiers are reported as `null`. Session IDs are opaque correlation labels, not ChatGPT URLs, credentials, or authorization boundaries. All retained processes remain visible in the snapshot.
 
 `read_process_output` accepts `process_id`, optional `stdout_offset`, `stderr_offset`, and `limit`. It returns the current state and the requested stdout/stderr slices. It never waits for state or output changes.
 

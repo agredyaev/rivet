@@ -6,14 +6,14 @@ use crate::{
     },
     context, filesystem, process, profile,
 };
-use rivet::mcp_wire::decode_client_message;
+use rivet::mcp_wire::{decode_client_message, session_id};
 use rmcp::{
     RoleServer,
     handler::server::router::tool::ToolRouter,
     handler::server::wrapper::Parameters,
     model::{
-        CallToolResult, ClientJsonRpcMessage, ContentBlock, Implementation, ServerCapabilities,
-        ServerConfig,
+        CallToolResult, ClientJsonRpcMessage, ContentBlock, Implementation, RequestMetaObject,
+        ServerCapabilities, ServerConfig,
     },
     schemars::JsonSchema,
     service::serve_directly,
@@ -239,7 +239,7 @@ impl Rivet {
 // Build the route table once instead of reconstructing it for each request.
 static ROUTER: LazyLock<ToolRouter<Rivet>> = LazyLock::new(Rivet::tool_router);
 
-const SERVER_INSTRUCTIONS: &str = "When multiple operations do not depend on each other's output, submit them in one batch. After submitting commands, continue any work that does not require their output instead of repeatedly polling. Use list_processes to read process state and read_process_output to read captured output. Do not build readiness queues, completion cursors, or custom polling protocols on top of Rivet. Before the first workspace file operation or registered command execution for a project in a task, call project_context with that project's absolute root path and generation omitted. Keep context separate for separate projects under the workspace. Before finishing the task, call project_checkpoint for each project only if at least one context record for that project must be added, removed, or changed. Do not checkpoint if the context snapshot is unchanged.";
+const SERVER_INSTRUCTIONS: &str = "When multiple operations do not depend on each other's output, submit them in one batch. After submitting commands, continue any work that does not require their output instead of repeatedly polling. Use list_processes to read process state and correlate session_id with current_session_id; a null session ID means no usable client identifier was supplied. Use read_process_output to read captured output. Do not build readiness queues, completion cursors, or custom polling protocols on top of Rivet. Before the first workspace file operation or registered command execution for a project in a task, call project_context with that project's absolute root path and generation omitted. Keep context separate for separate projects under the workspace. Before finishing the task, call project_checkpoint for each project only if at least one context record for that project must be added, removed, or changed. Do not checkpoint if the context snapshot is unchanged.";
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -311,8 +311,13 @@ impl Rivet {
     }
 
     #[tool(description = "Submit a registered command and return its managed process ID")]
-    async fn run_command(&self, Parameters(request): Parameters<CommandRequest>) -> CallToolResult {
-        result(process::submit(config::session(), request).await)
+    async fn run_command(
+        &self,
+        Parameters(request): Parameters<CommandRequest>,
+        meta: RequestMetaObject,
+    ) -> CallToolResult {
+        let session_id = session_id(meta.get("openai/session"));
+        result(process::submit(config::session(), request, &session_id).await)
     }
 
     #[tool(
@@ -321,6 +326,7 @@ impl Rivet {
     async fn run_commands(
         &self,
         Parameters(request): Parameters<RunCommandsRequest>,
+        meta: RequestMetaObject,
     ) -> CallToolResult {
         if request.commands.is_empty() || request.commands.len() > MAX_RUNNING_PROCESSES {
             return result(Err(Fault::new(
@@ -331,15 +337,18 @@ impl Rivet {
 
         let batch_started = profile::enabled().then(Instant::now);
         let rss_before_bytes = profile::self_current_rss_bytes();
+        let session_id = session_id(meta.get("openai/session"));
         let mut rows = Vec::with_capacity(request.commands.len());
         for command in request.commands {
-            rows.push(match process::submit(config::session(), command).await {
-                Ok(value) => json!({"ok": true, "result": value}),
-                Err(error) => json!({
-                    "ok": false,
-                    "error": serde_json::to_value(error).expect("serializable error")
-                }),
-            });
+            rows.push(
+                match process::submit(config::session(), command, &session_id).await {
+                    Ok(value) => json!({"ok": true, "result": value}),
+                    Err(error) => json!({
+                        "ok": false,
+                        "error": serde_json::to_value(error).expect("serializable error")
+                    }),
+                },
+            );
         }
 
         profile::event(|| {
@@ -360,15 +369,18 @@ impl Rivet {
     async fn start_process(
         &self,
         Parameters(request): Parameters<CommandRequest>,
+        meta: RequestMetaObject,
     ) -> CallToolResult {
-        result(process::start(config::session(), request).await)
+        let session_id = session_id(meta.get("openai/session"));
+        result(process::start(config::session(), request, &session_id).await)
     }
 
     #[tool(
-        description = "Return one snapshot of all retained running and completed managed processes"
+        description = "Return one snapshot of all retained running and completed managed processes, including each process's originating session ID and the current request's session ID when provided by the client"
     )]
-    fn list_processes(&self) -> CallToolResult {
-        result(Ok(process::list(config::session())))
+    fn list_processes(&self, meta: RequestMetaObject) -> CallToolResult {
+        let session_id = session_id(meta.get("openai/session"));
+        result(Ok(process::list(config::session(), &session_id)))
     }
 
     #[tool(description = "Read bounded captured stdout and stderr for one process")]
@@ -634,6 +646,43 @@ mod direct_tests {
                 .any(|tool| tool["name"] == "list_ready_processes")
         );
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direct_list_processes_uses_request_scoped_session_metadata() {
+        let _root = direct_root();
+        let runtime = Rivet::new();
+        let request = |id, meta: serde_json::Value| {
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "list_processes", "_meta": meta}
+            }))
+            .unwrap()
+        };
+        let a = request(1, json!({"openai/session": "chat-a"}));
+        let b = request(2, json!({"openai/session": "chat-b"}));
+        let (a, b) = tokio::join!(runtime.dispatch_jsonrpc(&a), runtime.dispatch_jsonrpc(&b));
+        for (response, expected) in [(a, "chat-a"), (b, "chat-b")] {
+            let Dispatch::Response(raw) = response.unwrap() else {
+                panic!("list_processes must return a terminal response");
+            };
+            let value: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(
+                value["result"]["structuredContent"]["current_session_id"],
+                expected
+            );
+        }
+        for meta in [json!({}), json!({"openai/session": 7})] {
+            let raw = request(3, meta);
+            let Dispatch::Response(raw) = runtime.dispatch_jsonrpc(&raw).await.unwrap() else {
+                panic!("list_processes must return a terminal response");
+            };
+            let value: Value = serde_json::from_slice(&raw).unwrap();
+            let content = &value["result"]["structuredContent"];
+            assert_eq!(content.get("current_session_id"), Some(&Value::Null));
+        }
     }
 
     #[tokio::test]

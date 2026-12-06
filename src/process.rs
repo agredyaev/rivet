@@ -12,7 +12,10 @@ use crate::{
     mcp::Fault,
     profile,
 };
-use rivet::output_buffer::{Buffer, OutputSlice, SliceError};
+use rivet::{
+    mcp_wire::{EMPTY_SESSION_ID, SessionId, session_id_str},
+    output_buffer::{Buffer, OutputSlice, SliceError},
+};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -57,6 +60,7 @@ struct ProcessArrays {
     // Any other result => completed.
     process_id: [u64; PROCESS_SLOTS],
     process_command: [CommandId; PROCESS_SLOTS],
+    process_session_id: [SessionId; PROCESS_SLOTS],
     process_pgid: [u32; PROCESS_SLOTS],
 
     // Running => monotonic start ns relative to ProcessState::epoch.
@@ -93,6 +97,7 @@ fn process_arrays_new() -> ProcessArrays {
     ProcessArrays {
         process_id: [0; PROCESS_SLOTS],
         process_command: [COMMAND_ID_ZERO; PROCESS_SLOTS],
+        process_session_id: [EMPTY_SESSION_ID; PROCESS_SLOTS],
         process_pgid: [0; PROCESS_SLOTS],
         process_time_ns: [0; PROCESS_SLOTS],
         process_result: [RESULT_RUNNING; PROCESS_SLOTS],
@@ -167,6 +172,7 @@ fn oldest_completed_slot(arrays: &ProcessArrays) -> Option<usize> {
 
 fn clear_process_slot(arrays: &mut ProcessArrays, slot: usize) {
     arrays.process_id[slot] = 0;
+    arrays.process_session_id[slot] = EMPTY_SESSION_ID;
 }
 
 #[inline]
@@ -273,6 +279,7 @@ fn reserve_process_slot(
     state: &ProcessState,
     max_running: usize,
     command: CommandId,
+    session_id: &SessionId,
 ) -> Result<(ProcessId, usize), Fault> {
     let mut arrays = state.arrays.lock().unwrap();
     if process_running_count(&arrays) >= max_running {
@@ -296,6 +303,7 @@ fn reserve_process_slot(
 
     arrays.process_id[slot] = id;
     arrays.process_command[slot] = command;
+    arrays.process_session_id[slot] = *session_id;
     arrays.process_pgid[slot] = 0;
     arrays.process_time_ns[slot] = process_now_ns(state);
     arrays.process_result[slot] = RESULT_RUNNING;
@@ -368,6 +376,7 @@ async fn spawn_process(
     config: &Config,
     request: CommandRequest,
     input_mode: InputMode,
+    session_id: &SessionId,
 ) -> Result<ProcessId, Fault> {
     let state = runtime_state();
     let profiling = profile::enabled();
@@ -385,7 +394,7 @@ async fn spawn_process(
     }
 
     let registry_started = profiling.then(Instant::now);
-    let (id, slot) = reserve_process_slot(state, MAX_RUNNING_PROCESSES, command_id)?;
+    let (id, slot) = reserve_process_slot(state, MAX_RUNNING_PROCESSES, command_id, session_id)?;
     let registry_us = registry_started
         .as_ref()
         .map(|started| started.elapsed().as_micros());
@@ -605,18 +614,33 @@ async fn supervise_process<Stdout, Stderr>(
     });
 }
 
-pub async fn submit(config: &Config, request: CommandRequest) -> Result<serde_json::Value, Fault> {
-    let id = spawn_process(config, request, InputMode::Closed).await?;
+pub async fn submit(
+    config: &Config,
+    request: CommandRequest,
+    session_id: &SessionId,
+) -> Result<serde_json::Value, Fault> {
+    let id = spawn_process(config, request, InputMode::Closed, session_id).await?;
     Ok(json!({"process_id": id.0}))
 }
 
-pub async fn start(config: &Config, request: CommandRequest) -> Result<serde_json::Value, Fault> {
-    let id = spawn_process(config, request, InputMode::Piped).await?;
+pub async fn start(
+    config: &Config,
+    request: CommandRequest,
+    session_id: &SessionId,
+) -> Result<serde_json::Value, Fault> {
+    let id = spawn_process(config, request, InputMode::Piped, session_id).await?;
     Ok(json!({"process_id": id.0}))
 }
 
-pub fn list(config: &Config) -> serde_json::Value {
-    let state = runtime_state();
+pub fn list(config: &Config, current_session_id: &SessionId) -> serde_json::Value {
+    list_state(runtime_state(), config, current_session_id)
+}
+
+fn list_state(
+    state: &ProcessState,
+    config: &Config,
+    current_session_id: &SessionId,
+) -> serde_json::Value {
     let arrays = state.arrays.lock().unwrap();
     let now_ns = process_now_ns(state);
     let mut slots = [0_usize; PROCESS_SLOTS];
@@ -637,6 +661,7 @@ pub fn list(config: &Config) -> serde_json::Value {
         if process_is_running(&arrays, slot) {
             running.push(json!({
                 "process_id": arrays.process_id[slot],
+                "session_id": session_id_str(&arrays.process_session_id[slot]),
                 "command": command_name(config, arrays.process_command[slot]),
                 "duration_ms": now_ns.saturating_sub(arrays.process_time_ns[slot]) / 1_000_000,
                 "stdout_bytes": stdout_bytes,
@@ -646,6 +671,7 @@ pub fn list(config: &Config) -> serde_json::Value {
         } else {
             completed.push(json!({
                 "process_id": arrays.process_id[slot],
+                "session_id": session_id_str(&arrays.process_session_id[slot]),
                 "command": command_name(config, arrays.process_command[slot]),
                 "duration_ms": arrays.process_time_ns[slot] / 1_000_000,
                 "exit_code": (arrays.process_result[slot] >= 0).then_some(arrays.process_result[slot]),
@@ -659,6 +685,7 @@ pub fn list(config: &Config) -> serde_json::Value {
     }
 
     json!({
+        "current_session_id": session_id_str(current_session_id),
         "running": running,
         "completed": completed,
     })
@@ -886,6 +913,43 @@ async fn drain_process_output<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_id_survives_completion_and_is_cleared_on_slot_reuse() {
+        let state = process_state_new(16, 16);
+        let a = rivet::mcp_wire::session_id(Some(&json!("chat-a")));
+        let b = rivet::mcp_wire::session_id(Some(&json!("chat-b")));
+        let (first, first_slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &a).unwrap();
+        let (second, second_slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &b).unwrap();
+        complete_process(&state, first, first_slot, RESULT_TIMED_OUT).unwrap();
+        complete_process(&state, second, second_slot, RESULT_STOPPED).unwrap();
+        {
+            let arrays = state.arrays.lock().unwrap();
+            assert_eq!(arrays.process_session_id[first_slot], a);
+            assert_eq!(arrays.process_session_id[second_slot], b);
+        }
+        for _ in 2..PROCESS_SLOTS {
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &b).unwrap();
+        }
+        let (reused, slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &EMPTY_SESSION_ID)
+                .unwrap();
+        assert_eq!(slot, first_slot);
+        assert_eq!(
+            state.arrays.lock().unwrap().process_session_id[slot],
+            EMPTY_SESSION_ID
+        );
+        release_reserved_process(&state, reused, slot);
+        let (rollback, slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &b).unwrap();
+        release_reserved_process(&state, rollback, slot);
+        let arrays = state.arrays.lock().unwrap();
+        assert_eq!(arrays.process_id[slot], 0);
+        assert_eq!(arrays.process_session_id[slot], EMPTY_SESSION_ID);
+        assert_eq!(arrays.process_session_id[second_slot], b);
+    }
 
     #[test]
     fn process_state_is_derived_from_id_and_result() {

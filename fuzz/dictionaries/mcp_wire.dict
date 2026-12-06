@@ -10,3 +10,5 @@
 "tools/list"
 "tools/call"
 "notifications/initialized"
+"_meta"
+"openai/session"
