@@ -917,14 +917,34 @@ mod tests {
     #[test]
     fn session_id_survives_completion_and_is_cleared_on_slot_reuse() {
         let state = process_state_new(16, 16);
+        let config = crate::config::build_test_config(
+            crate::config::test_session().root.path.clone(),
+            vec!["true".into()],
+            vec!["/usr/bin/true".into()],
+            Vec::new(),
+            false,
+        )
+        .unwrap();
         let a = rivet::mcp_wire::session_id(Some(&json!("chat-a")));
         let b = rivet::mcp_wire::session_id(Some(&json!("chat-b")));
         let (first, first_slot) =
             reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &a).unwrap();
         let (second, second_slot) =
             reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &b).unwrap();
+        let snapshot = list_state(&state, &config, &b);
+        assert_eq!(snapshot["current_session_id"], "chat-b");
+        assert_eq!(snapshot["running"][0]["session_id"], "chat-a");
+        assert_eq!(snapshot["running"][1]["session_id"], "chat-b");
+        assert_eq!(snapshot["running"][0]["process_id"], first.0);
+        assert_eq!(snapshot["running"][1]["process_id"], second.0);
         complete_process(&state, first, first_slot, RESULT_TIMED_OUT).unwrap();
         complete_process(&state, second, second_slot, RESULT_STOPPED).unwrap();
+        let snapshot = list_state(&state, &config, &EMPTY_SESSION_ID);
+        assert_eq!(snapshot["current_session_id"], serde_json::Value::Null);
+        assert_eq!(snapshot["completed"][0]["session_id"], "chat-a");
+        assert_eq!(snapshot["completed"][1]["session_id"], "chat-b");
+        assert_eq!(snapshot["completed"][0]["timed_out"], true);
+        assert_eq!(snapshot["completed"][1]["stopped"], true);
         {
             let arrays = state.arrays.lock().unwrap();
             assert_eq!(arrays.process_session_id[first_slot], a);
@@ -941,6 +961,14 @@ mod tests {
             state.arrays.lock().unwrap().process_session_id[slot],
             EMPTY_SESSION_ID
         );
+        let snapshot = list_state(&state, &config, &a);
+        let row = snapshot["running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["process_id"] == reused.0)
+            .unwrap();
+        assert_eq!(row.get("session_id"), Some(&serde_json::Value::Null));
         release_reserved_process(&state, reused, slot);
         let (rollback, slot) =
             reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &b).unwrap();

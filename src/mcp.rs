@@ -239,7 +239,7 @@ impl Rivet {
 // Build the route table once instead of reconstructing it for each request.
 static ROUTER: LazyLock<ToolRouter<Rivet>> = LazyLock::new(Rivet::tool_router);
 
-const SERVER_INSTRUCTIONS: &str = "When multiple operations do not depend on each other's output, submit them in one batch. After submitting commands, continue any work that does not require their output instead of repeatedly polling. Use list_processes to read process state and correlate session_id with current_session_id; a null session ID means no usable client identifier was supplied. Use read_process_output to read captured output. Do not build readiness queues, completion cursors, or custom polling protocols on top of Rivet. Before the first workspace file operation or registered command execution for a project in a task, call project_context with that project's absolute root path and generation omitted. Keep context separate for separate projects under the workspace. Before finishing the task, call project_checkpoint for each project only if at least one context record for that project must be added, removed, or changed. Do not checkpoint if the context snapshot is unchanged.";
+const SERVER_INSTRUCTIONS: &str = "When multiple operations do not depend on each other's output, submit them in one batch. After submitting commands, continue any work that does not require their output instead of repeatedly polling. Use list_processes to read process state and read_process_output to read captured output. Do not build readiness queues, completion cursors, or custom polling protocols on top of Rivet. Before the first workspace file operation or registered command execution for a project in a task, call project_context with that project's absolute root path and generation omitted. Keep context separate for separate projects under the workspace. Before finishing the task, call project_checkpoint for each project only if at least one context record for that project must be added, removed, or changed. Do not checkpoint if the context snapshot is unchanged.";
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -376,7 +376,7 @@ impl Rivet {
     }
 
     #[tool(
-        description = "Return one snapshot of all retained running and completed managed processes, including each process's originating session ID and the current request's session ID when provided by the client"
+        description = "Return one snapshot of all retained running and completed processes. Match session_id to current_session_id to identify processes started by the current chat; null means unknown."
     )]
     fn list_processes(&self, meta: RequestMetaObject) -> CallToolResult {
         let session_id = session_id(meta.get("openai/session"));
@@ -631,6 +631,17 @@ mod direct_tests {
         };
         let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         let tools = value["result"]["tools"].as_array().unwrap();
+        for name in [
+            "run_command",
+            "run_commands",
+            "start_process",
+            "list_processes",
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let properties = &tool["inputSchema"]["properties"];
+            assert!(properties.get("meta").is_none());
+            assert!(properties.get("session_id").is_none());
+        }
         assert!(tools.iter().any(|tool| tool["name"] == "run_command"));
         assert!(tools.iter().any(|tool| tool["name"] == "read_files"));
         assert!(tools.iter().any(|tool| tool["name"] == "list_processes"));

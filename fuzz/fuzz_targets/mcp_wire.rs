@@ -21,6 +21,14 @@ fuzz_target!(|data: &[u8]| {
 
     let kind = inbound_kind(&message);
     let encoded = serde_json::to_vec(&message).unwrap();
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(data)
+        && value["method"] == "tools/call"
+    {
+        let expected = session_id(value.pointer("/params/_meta/openai~1session"));
+        let encoded_value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let actual = session_id(encoded_value.pointer("/params/_meta/openai~1session"));
+        assert_eq!(actual, expected);
+    }
     let reparsed = decode_client_message(&encoded).unwrap();
     assert_eq!(inbound_kind(&reparsed), kind);
 
