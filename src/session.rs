@@ -209,6 +209,13 @@ fn print_scope<W: Write>(output: &mut W, config: &Config, color: bool) -> io::Re
             "disabled"
         }
     )?;
+    if let Some(common) = &config.git_common {
+        writeln!(
+            output,
+            "  {check} Linked Git common directory: {}",
+            common.path.display()
+        )?;
+    }
     if config.command_path_grant.is_empty() {
         writeln!(output, "  {check} Command paths: none")?;
     } else {

@@ -28,37 +28,39 @@ fn is_git(executable: &Path) -> bool {
     executable.file_name().and_then(|name| name.to_str()) == Some("git")
 }
 
-fn git_metadata_paths(workspace: &Path) -> Vec<PathBuf> {
+// Resolve a linked worktree only at session startup, never from a tool call.
+pub(crate) fn startup_git_common(workspace: &Path) -> Option<PathBuf> {
     let dot_git = workspace.join(".git");
-    let Ok(pointer) = fs::read_to_string(&dot_git) else {
-        return Vec::new();
-    };
-    let Some(value) = pointer.trim().strip_prefix("gitdir:") else {
-        return Vec::new();
-    };
-
-    let raw_gitdir = PathBuf::from(value.trim());
-    let gitdir = if raw_gitdir.is_absolute() {
-        raw_gitdir
-    } else {
-        workspace.join(raw_gitdir)
-    };
-    let gitdir = fs::canonicalize(&gitdir).unwrap_or(gitdir);
-
-    let mut paths = vec![gitdir.clone()];
-    if let Ok(common) = fs::read_to_string(gitdir.join("commondir")) {
-        let raw_common = PathBuf::from(common.trim());
-        let common = if raw_common.is_absolute() {
-            raw_common
-        } else {
-            gitdir.join(raw_common)
-        };
-        let common = fs::canonicalize(&common).unwrap_or(common);
-        if common != gitdir {
-            paths.push(common);
-        }
+    if !fs::symlink_metadata(&dot_git).ok()?.is_file() {
+        return None;
     }
-    paths
+    let pointer = fs::read_to_string(&dot_git).ok()?;
+    let value = pointer.trim().strip_prefix("gitdir:")?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let gitdir = fs::canonicalize(workspace.join(value)).ok()?;
+    let common_marker = gitdir.join("commondir");
+    let backlink = gitdir.join("gitdir");
+    if !fs::symlink_metadata(&common_marker).ok()?.is_file()
+        || !fs::symlink_metadata(&backlink).ok()?.is_file()
+    {
+        return None;
+    }
+    let common_value = fs::read_to_string(common_marker).ok()?;
+    let backlink_value = fs::read_to_string(backlink).ok()?;
+    if common_value.trim().is_empty() || backlink_value.trim().is_empty() {
+        return None;
+    }
+    let common = fs::canonicalize(gitdir.join(common_value.trim())).ok()?;
+    let linked = fs::canonicalize(gitdir.join(backlink_value.trim())).ok()?;
+    if gitdir.parent() != Some(common.join("worktrees").as_path())
+        || linked != fs::canonicalize(dot_git).ok()?
+        || !common.is_dir()
+    {
+        return None;
+    }
+    Some(common)
 }
 
 fn cache_root(workspace: &Path) -> PathBuf {
@@ -243,7 +245,16 @@ pub fn command(
     cwd: &Path,
     network: bool,
 ) -> Result<Command, String> {
-    command_with_paths(executable, args, workspace, cwd, &[], network)
+    let common = startup_git_common(workspace);
+    command_with_paths(
+        executable,
+        args,
+        workspace,
+        cwd,
+        &[],
+        common.as_deref(),
+        network,
+    )
 }
 
 pub fn command_with_paths(
@@ -252,6 +263,7 @@ pub fn command_with_paths(
     workspace: &Path,
     cwd: &Path,
     command_paths: &[PathBuf],
+    git_common: Option<&Path>,
     network: bool,
 ) -> Result<Command, String> {
     let cache_started = Instant::now();
@@ -267,17 +279,41 @@ pub fn command_with_paths(
 
     #[cfg(target_os = "macos")]
     {
-        macos_command(executable, args, workspace, cwd, command_paths, network)
+        macos_command(
+            executable,
+            args,
+            workspace,
+            cwd,
+            command_paths,
+            git_common,
+            network,
+        )
     }
 
     #[cfg(target_os = "linux")]
     {
-        linux_command(executable, args, workspace, cwd, command_paths, network)
+        linux_command(
+            executable,
+            args,
+            workspace,
+            cwd,
+            command_paths,
+            git_common,
+            network,
+        )
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (executable, args, workspace, cwd, command_paths, network);
+        let _ = (
+            executable,
+            args,
+            workspace,
+            cwd,
+            command_paths,
+            git_common,
+            network,
+        );
         Err("native sandbox is supported on macOS and Linux/WSL2 only".into())
     }
 }
@@ -332,6 +368,7 @@ fn macos_profile(
     executable: &Path,
     workspace: &Path,
     command_paths: &[PathBuf],
+    git_common: Option<&Path>,
     network: bool,
 ) -> String {
     let workspace = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
@@ -433,11 +470,11 @@ fn macos_profile(
     profile.push_str(&allow_read_rule(Path::new("/private/var/select")));
 
     if is_git(executable) {
-        for path in git_metadata_paths(&workspace) {
-            profile.push_str(&allow_read_rule(&path));
+        if let Some(path) = git_common {
+            profile.push_str(&allow_read_rule(path));
             profile.push_str(&format!(
                 "(allow file-write* (subpath \"{}\"))\n",
-                seatbelt_literal(&path)
+                seatbelt_literal(path)
             ));
         }
         if let Some(xcode_cache) =
@@ -468,6 +505,7 @@ fn macos_command(
     workspace: &Path,
     cwd: &Path,
     command_paths: &[PathBuf],
+    git_common: Option<&Path>,
     network: bool,
 ) -> Result<Command, String> {
     const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -476,7 +514,7 @@ fn macos_command(
     }
 
     let profile_started = Instant::now();
-    let seatbelt = macos_profile(executable, workspace, command_paths, network);
+    let seatbelt = macos_profile(executable, workspace, command_paths, git_common, network);
     let profile_us = profile_started.elapsed().as_micros();
 
     let command_started = Instant::now();
@@ -530,6 +568,7 @@ fn linux_command(
     workspace: &Path,
     cwd: &Path,
     command_paths: &[PathBuf],
+    git_common: Option<&Path>,
     network: bool,
 ) -> Result<Command, String> {
     let bwrap = bubblewrap().ok_or(
@@ -585,10 +624,10 @@ fn linux_command(
     for path in command_paths {
         command.arg("--bind").arg(path).arg(path);
     }
-    if is_git(executable) {
-        for path in git_metadata_paths(workspace) {
-            command.arg("--bind").arg(&path).arg(&path);
-        }
+    if is_git(executable)
+        && let Some(path) = git_common
+    {
+        command.arg("--bind").arg(path).arg(path);
     }
 
     let cache = cache_root(workspace);
@@ -650,11 +689,43 @@ mod tests {
         )
         .unwrap();
         fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            worktree_git.join("gitdir"),
+            workspace.join(".git").to_str().unwrap(),
+        )
+        .unwrap();
 
-        let paths = git_metadata_paths(&workspace);
-        assert_eq!(paths.len(), 2);
-        assert_eq!(paths[0], worktree_git.canonicalize().unwrap());
-        assert_eq!(paths[1], common.canonicalize().unwrap());
+        let config = crate::config::build_test_config(
+            workspace.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let common_path = &config.git_common.as_ref().unwrap().path;
+        assert_eq!(common_path, &common.canonicalize().unwrap());
+        fs::write(worktree_git.join("commondir"), "..\n").unwrap();
+        assert!(startup_git_common(&workspace).is_none());
+        assert_eq!(common_path, &common.canonicalize().unwrap());
+        #[cfg(target_os = "macos")]
+        {
+            let profile = macos_profile(
+                Path::new("/usr/bin/git"),
+                &config.root.path,
+                &[],
+                Some(common_path),
+                false,
+            );
+            assert!(profile.contains(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                seatbelt_literal(common_path)
+            )));
+            assert!(!profile.contains(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                seatbelt_literal(&common.join("worktrees"))
+            )));
+        }
 
         fs::remove_dir_all(base).unwrap();
     }
@@ -681,6 +752,11 @@ mod tests {
         )
         .unwrap();
         fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            worktree_git.join("gitdir"),
+            workspace.join(".git").to_str().unwrap(),
+        )
+        .unwrap();
 
         let command = linux_command(
             Path::new("/usr/bin/git"),
@@ -688,6 +764,7 @@ mod tests {
             &workspace,
             &workspace,
             &[],
+            startup_git_common(&workspace).as_deref(),
             false,
         )
         .unwrap();
@@ -695,16 +772,15 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        for path in [
-            worktree_git.canonicalize().unwrap(),
-            common.canonicalize().unwrap(),
-        ] {
-            let value = path.to_string_lossy().into_owned();
-            assert!(
-                args.windows(3)
-                    .any(|window| window == ["--bind", value.as_str(), value.as_str()])
-            );
-        }
+        let value = common
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            args.windows(3)
+                .any(|window| window == ["--bind", value.as_str(), value.as_str()])
+        );
 
         fs::remove_dir_all(base).unwrap();
     }
@@ -848,6 +924,7 @@ mod tests {
             Path::new("/bin/cat"),
             &workspace,
             std::slice::from_ref(&allowed_dir),
+            None,
             false,
         );
         let allowed = seatbelt_literal(&allowed_dir);
@@ -873,6 +950,7 @@ mod tests {
             Path::new("/bin/cat"),
             &workspace,
             std::slice::from_ref(&allowed_dir),
+            None,
             true,
         );
         let allowed = seatbelt_literal(&allowed_dir);
@@ -888,12 +966,14 @@ mod tests {
             Path::new("/bin/cat"),
             &workspace,
             std::slice::from_ref(&allowed_dir),
+            None,
             false,
         );
         assert!(!offline_profile.contains(socket_family_grant));
         assert!(!offline_profile.contains(&socket_grant));
 
-        let network_without_paths = macos_profile(Path::new("/bin/cat"), &workspace, &[], true);
+        let network_without_paths =
+            macos_profile(Path::new("/bin/cat"), &workspace, &[], None, true);
         assert!(!network_without_paths.contains(socket_family_grant));
 
         fs::remove_dir_all(base).unwrap();
@@ -914,6 +994,7 @@ mod tests {
             &workspace,
             &workspace,
             std::slice::from_ref(&allowed_dir),
+            None,
             false,
         )
         .unwrap();
@@ -1095,6 +1176,7 @@ mod tests {
             &workspace,
             &workspace,
             std::slice::from_ref(&socket_dir),
+            None,
             false,
         )
         .unwrap();
@@ -1115,6 +1197,7 @@ mod tests {
             &workspace,
             &workspace,
             std::slice::from_ref(&socket_dir),
+            None,
             true,
         )
         .unwrap();

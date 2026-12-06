@@ -1,136 +1,147 @@
 //! Persistent project context: flat immutable snapshots plus one append-only index.
 
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions, OpenOptionsExt};
 use std::{
-    fmt::Write as _,
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const MAGIC: &[u8; 4] = b"RVCT";
-const VERSION: u16 = 1;
+#[path = "context_format.rs"]
+mod format;
+
+pub(crate) use format::ContextError;
+use format::{
+    FRAME_HEADER_BYTES, MAGIC, MAX_CONTEXT_RECORDS, MAX_CONTEXT_TEXT_BYTES, MAX_SEGMENT_BYTES,
+    VERSION, encode_snapshot, validate_and_format,
+};
+
 const INDEX_ENTRY_BYTES: u64 = 16;
-const FRAME_HEADER_BYTES: usize = 26;
-const MAX_SEGMENT_BYTES: u64 = 1024 * 1024;
-const MAX_CONTEXT_RECORDS: usize = 128;
-const MAX_CONTEXT_TEXT_BYTES: usize = 32 * 1024;
 const PRUNE_WATERMARK_BYTES: usize = 8;
 const PRUNE_WATERMARK_FILE: &str = "context.pruned";
 
-#[repr(u8)]
-#[derive(Clone, Copy)]
-enum ContextKind {
-    Goal = 1,
-    Responsibility = 2,
-    Constraint = 3,
-    Decision = 4,
-    Finding = 5,
-    Todo = 6,
+fn storage_error(error: io::Error) -> ContextError {
+    ContextError::storage(error.to_string())
 }
 
-impl ContextKind {
-    fn from_code(code: &str) -> Option<Self> {
-        match code {
-            "G" => Some(Self::Goal),
-            "R" => Some(Self::Responsibility),
-            "C" => Some(Self::Constraint),
-            "D" => Some(Self::Decision),
-            "F" => Some(Self::Finding),
-            "T" => Some(Self::Todo),
-            _ => None,
-        }
+// All runtime path resolution stays relative to an existing directory capability.
+fn marker_path(base: &Path, root_path: &Path, value: &str) -> Result<PathBuf, ContextError> {
+    let path = Path::new(value.trim());
+    if path.as_os_str().is_empty() {
+        return Err(ContextError::storage("empty Git metadata pointer"));
     }
-
-    fn code(byte: u8) -> Option<u8> {
-        match byte {
-            1 => Some(b'G'),
-            2 => Some(b'R'),
-            3 => Some(b'C'),
-            4 => Some(b'D'),
-            5 => Some(b'F'),
-            6 => Some(b'T'),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct ContextError {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-}
-
-impl ContextError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-
-    fn storage(message: impl Into<String>) -> Self {
-        Self::new("STORAGE_ERROR", message)
-    }
-}
-
-fn context_dir(workspace: &Path) -> Result<PathBuf, ContextError> {
-    let dot_git = workspace.join(".git");
-    let git_dir =
-        if dot_git.is_dir() {
-            Some(fs::canonicalize(&dot_git).map_err(|error| {
-                ContextError::storage(format!("{}: {error}", dot_git.display()))
-            })?)
-        } else if dot_git.is_file() {
-            let marker = fs::read_to_string(&dot_git).map_err(|error| {
-                ContextError::storage(format!("{}: {error}", dot_git.display()))
-            })?;
-            let value = marker
-                .trim()
-                .strip_prefix("gitdir:")
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| ContextError::storage("invalid .git file"))?;
-            let path = Path::new(value);
-            let resolved = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                workspace.join(path)
-            };
-            Some(fs::canonicalize(&resolved).map_err(|error| {
-                ContextError::storage(format!("{}: {error}", resolved.display()))
-            })?)
-        } else {
-            None
-        };
-
-    let Some(git_dir) = git_dir else {
-        return Ok(workspace.join(".rivet/context"));
-    };
-
-    let common_marker = git_dir.join("commondir");
-    let common_dir = if common_marker.is_file() {
-        let value = fs::read_to_string(&common_marker).map_err(|error| {
-            ContextError::storage(format!("{}: {error}", common_marker.display()))
-        })?;
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(ContextError::storage("empty Git commondir"));
-        }
-        let path = Path::new(value);
-        let resolved = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            git_dir.join(path)
-        };
-        fs::canonicalize(&resolved)
-            .map_err(|error| ContextError::storage(format!("{}: {error}", resolved.display())))?
+    if path.is_absolute() {
+        path.strip_prefix(root_path)
+            .map(Path::to_path_buf)
+            .map_err(|_| ContextError::storage("Git metadata is outside startup workspace"))
     } else {
-        git_dir
-    };
+        Ok(base.join(path))
+    }
+}
 
-    Ok(common_dir.join("rivet/context"))
+pub(crate) fn resolve(
+    root: &Dir,
+    root_path: &Path,
+    project: &Path,
+    startup_common: Option<&Dir>,
+) -> Result<(Dir, &'static str), ContextError> {
+    if (project == Path::new(".") || project.as_os_str().is_empty())
+        && let Some(common) = startup_common
+    {
+        return Ok((common.try_clone().map_err(storage_error)?, "rivet/context"));
+    }
+
+    let project_dir = root.open_dir(project).map_err(storage_error)?;
+    let marker = match project_dir.symlink_metadata(".git") {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((project_dir, ".rivet/context"));
+        }
+        Err(error) => return Err(storage_error(error)),
+    };
+    let git_path = if marker.is_dir() {
+        project.join(".git")
+    } else if marker.is_file() {
+        let marker = read_marker(&project_dir, ".git")?;
+        let value = marker
+            .trim()
+            .strip_prefix("gitdir:")
+            .ok_or_else(|| ContextError::storage("invalid .git file"))?;
+        marker_path(project, root_path, value)?
+    } else {
+        return Err(ContextError::storage("invalid .git marker type"));
+    };
+    let git_path = root.canonicalize(&git_path).map_err(storage_error)?;
+    let git = root.open_dir(&git_path).map_err(storage_error)?;
+    let common = match git.symlink_metadata("commondir") {
+        Ok(meta) if meta.is_file() => {
+            let value = read_marker(&git, "commondir")?;
+            let path = marker_path(&git_path, root_path, &value)?;
+            root.open_dir(path).map_err(storage_error)?
+        }
+        Ok(_) => return Err(ContextError::storage("invalid Git commondir marker type")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => git,
+        Err(error) => return Err(storage_error(error)),
+    };
+    Ok((common, "rivet/context"))
+}
+
+fn open_regular(dir: &Dir, path: &Path, write: bool, create: bool) -> io::Result<File> {
+    let mut options = CapOpenOptions::new();
+    options
+        .read(true)
+        .write(write)
+        .create_new(create)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = dir.open_with(path, &options)?.into_std();
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "context file must be a regular, unlinked file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_marker(dir: &Dir, name: &str) -> Result<String, ContextError> {
+    let mut text = String::new();
+    open_regular(dir, Path::new(name), false, false)
+        .map_err(storage_error)?
+        .take(4097)
+        .read_to_string(&mut text)
+        .map_err(storage_error)?;
+    if text.len() > 4096 {
+        return Err(ContextError::storage("Git metadata pointer is too long"));
+    }
+    Ok(text)
+}
+
+fn open_storage(base: &Dir, relative: &str, create: bool) -> Result<Option<Dir>, ContextError> {
+    let mut dir = base.try_clone().map_err(storage_error)?;
+    let mut options = CapOpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    // Each fixed storage component is opened without following links.
+    for name in relative.split('/') {
+        if create {
+            match dir.create_dir(name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(storage_error(error)),
+            }
+        }
+        dir = match dir.open_with(name, &options) {
+            Ok(file) => Dir::from_std_file(file.into_std()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+            Err(error) => return Err(storage_error(error)),
+        };
+    }
+    Ok(Some(dir))
 }
 
 fn read_index_entry(file: &mut File, generation: u64) -> Result<(u64, u64), ContextError> {
@@ -216,163 +227,14 @@ fn read_frame_header(
     Ok((header, frame_bytes, record_count, text_bytes))
 }
 
-pub(crate) fn encode_snapshot(snapshot: &str) -> Result<(u64, Vec<u8>), ContextError> {
-    let body = snapshot.strip_suffix('\n').unwrap_or(snapshot);
-    let mut lines = body.split('\n');
-    let first = lines
-        .next()
-        .ok_or_else(|| ContextError::new("INVALID_CONTEXT", "missing GEN line"))?;
-    if first.as_bytes().contains(&b'\r') {
-        return Err(ContextError::new(
-            "INVALID_CONTEXT",
-            "snapshot must not contain carriage returns",
-        ));
-    }
-    let expected = first
-        .strip_prefix("GEN\t")
-        .ok_or_else(|| ContextError::new("INVALID_CONTEXT", "first line must be GEN<TAB>N"))?
-        .parse::<u64>()
-        .map_err(|_| ContextError::new("INVALID_CONTEXT", "invalid GEN value"))?;
-    let new_generation = expected
-        .checked_add(1)
-        .ok_or_else(|| ContextError::new("INVALID_CONTEXT", "generation overflow"))?;
-
-    let mut record_count = 0_usize;
-    let mut text_bytes = 0_usize;
-    for line in lines {
-        if line.as_bytes().contains(&b'\r') {
-            return Err(ContextError::new(
-                "INVALID_CONTEXT",
-                "snapshot must not contain carriage returns",
-            ));
-        }
-        let (kind, text) = line
-            .split_once('\t')
-            .ok_or_else(|| ContextError::new("INVALID_CONTEXT", "record must contain a tab"))?;
-        ContextKind::from_code(kind)
-            .ok_or_else(|| ContextError::new("INVALID_CONTEXT", "invalid context kind"))?;
-        if text.is_empty() {
-            return Err(ContextError::new(
-                "INVALID_CONTEXT",
-                "record text must not be empty",
-            ));
-        }
-        record_count += 1;
-        if record_count > MAX_CONTEXT_RECORDS {
-            return Err(ContextError::new(
-                "INVALID_CONTEXT",
-                "snapshot record count exceeds limit",
-            ));
-        }
-        text_bytes = text_bytes
-            .checked_add(text.len())
-            .ok_or_else(|| ContextError::new("INVALID_CONTEXT", "snapshot text size overflow"))?;
-        if text_bytes > MAX_CONTEXT_TEXT_BYTES {
-            return Err(ContextError::new(
-                "INVALID_CONTEXT",
-                "snapshot text bytes exceed limit",
-            ));
-        }
-    }
-
-    let frame_bytes = FRAME_HEADER_BYTES
-        .checked_add(record_count)
-        .and_then(|value| value.checked_add(4_usize.checked_mul(record_count + 1)?))
-        .and_then(|value| value.checked_add(text_bytes))
-        .ok_or_else(|| ContextError::new("INVALID_CONTEXT", "frame size overflow"))?;
-    if frame_bytes as u64 > MAX_SEGMENT_BYTES {
-        return Err(ContextError::new(
-            "INVALID_CONTEXT",
-            "snapshot does not fit in one segment",
-        ));
-    }
-
-    let mut frame = vec![0_u8; frame_bytes];
-    frame[0..4].copy_from_slice(MAGIC);
-    frame[4..6].copy_from_slice(&VERSION.to_le_bytes());
-    frame[6..14].copy_from_slice(&new_generation.to_le_bytes());
-    frame[14..18].copy_from_slice(&(frame_bytes as u32).to_le_bytes());
-    frame[18..22].copy_from_slice(&(record_count as u32).to_le_bytes());
-    frame[22..26].copy_from_slice(&(text_bytes as u32).to_le_bytes());
-
-    let kinds_start = FRAME_HEADER_BYTES;
-    let offsets_start = kinds_start + record_count;
-    let text_start = offsets_start + 4 * (record_count + 1);
-    let mut text_offset = 0_usize;
-    frame[offsets_start..offsets_start + 4].copy_from_slice(&0_u32.to_le_bytes());
-
-    for (index, line) in body.split('\n').skip(1).enumerate() {
-        let (kind, text) = line.split_once('\t').unwrap();
-        frame[kinds_start + index] = ContextKind::from_code(kind).unwrap() as u8;
-        let start = text_start + text_offset;
-        frame[start..start + text.len()].copy_from_slice(text.as_bytes());
-        text_offset += text.len();
-        let offset = offsets_start + 4 * (index + 1);
-        frame[offset..offset + 4].copy_from_slice(&(text_offset as u32).to_le_bytes());
-    }
-
-    Ok((expected, frame))
-}
-
-pub(crate) fn validate_and_format(
-    frame: &[u8],
-    generation: u64,
-    record_count: usize,
-    text_bytes: usize,
-) -> Result<String, ContextError> {
-    let kinds_start = FRAME_HEADER_BYTES;
-    let offsets_start = kinds_start + record_count;
-    let text_start = offsets_start + 4 * (record_count + 1);
-    if frame.len() != text_start + text_bytes {
-        return Err(ContextError::storage("frame length does not match header"));
-    }
-
-    let first_offset =
-        u32::from_le_bytes(frame[offsets_start..offsets_start + 4].try_into().unwrap()) as usize;
-    if first_offset != 0 {
-        return Err(ContextError::storage("first text offset is not zero"));
-    }
-
-    let mut output = String::with_capacity(text_bytes + record_count * 3 + 24);
-    writeln!(&mut output, "GEN\t{generation}").unwrap();
-
-    let mut start = 0_usize;
-    for index in 0..record_count {
-        let code = ContextKind::code(frame[kinds_start + index])
-            .ok_or_else(|| ContextError::storage("invalid context kind"))?;
-        let offset = offsets_start + 4 * (index + 1);
-        let end = u32::from_le_bytes(frame[offset..offset + 4].try_into().unwrap()) as usize;
-        if end < start || end > text_bytes {
-            return Err(ContextError::storage("invalid text offsets"));
-        }
-        if end == start {
-            return Err(ContextError::storage("record text is empty"));
-        }
-        let bytes = &frame[text_start + start..text_start + end];
-        if bytes.iter().any(|byte| matches!(byte, b'\n' | b'\r')) {
-            return Err(ContextError::storage(
-                "record text contains a line separator",
-            ));
-        }
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| ContextError::storage("record text is not valid UTF-8"))?;
-        output.push(code as char);
-        output.push('\t');
-        output.push_str(text);
-        output.push('\n');
-        start = end;
-    }
-    if start != text_bytes {
-        return Err(ContextError::storage(
-            "final text offset does not match text bytes",
-        ));
-    }
-    Ok(output)
-}
-
-fn pruned_before_segment(dir: &Path) -> Result<Option<u64>, ContextError> {
-    let path = dir.join(PRUNE_WATERMARK_FILE);
-    let bytes = match fs::read(&path) {
+fn pruned_before_segment(dir: &Dir) -> Result<Option<u64>, ContextError> {
+    let path = Path::new(PRUNE_WATERMARK_FILE);
+    let bytes = match open_regular(dir, path, false, false).and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take((PRUNE_WATERMARK_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -394,7 +256,7 @@ fn pruned_before_segment(dir: &Path) -> Result<Option<u64>, ContextError> {
     Ok(Some(segment))
 }
 
-fn record_pruned_before_segment(dir: &Path, segment: u64) -> Result<(), ContextError> {
+fn record_pruned_before_segment(dir: &Dir, segment: u64) -> Result<(), ContextError> {
     if segment == 0 {
         return Ok(());
     }
@@ -402,33 +264,47 @@ fn record_pruned_before_segment(dir: &Path, segment: u64) -> Result<(), ContextE
         return Ok(());
     }
 
-    let path = dir.join(PRUNE_WATERMARK_FILE);
-    let temporary = dir.join("context.pruned.tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)
+    let path = Path::new(PRUNE_WATERMARK_FILE);
+    let temporary = Path::new("context.pruned.tmp");
+    // Discard a stale temporary name without following it.
+    match dir.remove_file(temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(storage_error(error)),
+    }
+    let mut file = open_regular(dir, temporary, true, true)
         .map_err(|error| ContextError::storage(format!("{}: {error}", temporary.display())))?;
     file.write_all(&segment.to_le_bytes())
         .map_err(|error| ContextError::storage(format!("prune watermark write failed: {error}")))?;
     file.sync_all()
         .map_err(|error| ContextError::storage(format!("prune watermark sync failed: {error}")))?;
-    fs::rename(&temporary, &path)
+    dir.rename(temporary, dir, path)
         .map_err(|error| ContextError::storage(format!("{}: {error}", path.display())))?;
     sync_dir(dir)
 }
 
-fn sync_dir(dir: &Path) -> Result<(), ContextError> {
-    File::open(dir)
+fn sync_dir(dir: &Dir) -> Result<(), ContextError> {
+    dir.open(".")
         .and_then(|file| file.sync_all())
-        .map_err(|error| ContextError::storage(format!("{}: {error}", dir.display())))
+        .map_err(storage_error)
 }
 
-pub(crate) fn read(workspace: &Path, generation: Option<u64>) -> Result<String, ContextError> {
-    let dir = context_dir(workspace)?;
-    let index_path = dir.join("context.idx");
-    let mut index = match File::open(&index_path) {
+pub(crate) fn read(
+    base: &Dir,
+    relative: &str,
+    generation: Option<u64>,
+) -> Result<String, ContextError> {
+    let Some(dir) = open_storage(base, relative, false)? else {
+        return match generation {
+            None => Ok("GEN\t0\n".into()),
+            Some(_) => Err(ContextError::new(
+                "INVALID_GENERATION",
+                "no persisted context exists",
+            )),
+        };
+    };
+    let index_path = Path::new("context.idx");
+    let mut index = match open_regular(&dir, index_path, false, false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return match generation {
@@ -473,8 +349,8 @@ pub(crate) fn read(workspace: &Path, generation: Option<u64>) -> Result<String, 
     let (virtual_offset, _) = read_index_entry(&mut index, wanted)?;
     let segment_id = virtual_offset / MAX_SEGMENT_BYTES;
     let offset = virtual_offset % MAX_SEGMENT_BYTES;
-    let segment_path = dir.join(format!("context.{segment_id:06}.bin"));
-    let mut segment = match File::open(&segment_path) {
+    let segment_path = PathBuf::from(format!("context.{segment_id:06}.bin"));
+    let mut segment = match open_regular(&dir, &segment_path, false, false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if pruned_before_segment(&dir)?
@@ -509,7 +385,8 @@ pub(crate) fn read(workspace: &Path, generation: Option<u64>) -> Result<String, 
 }
 
 pub(crate) fn checkpoint(
-    workspace: &Path,
+    base: &Dir,
+    relative: &str,
     snapshot: &str,
     mutation: &Mutex<()>,
 ) -> Result<u64, ContextError> {
@@ -524,15 +401,13 @@ pub(crate) fn checkpoint(
         }
     }
     let new_generation = expected + 1;
-    let dir = context_dir(workspace)?;
     let _guard = mutation
         .lock()
         .map_err(|_| ContextError::storage("mutation lock is poisoned"))?;
 
-    fs::create_dir_all(&dir)
-        .map_err(|error| ContextError::storage(format!("{}: {error}", dir.display())))?;
-    let index_path = dir.join("context.idx");
-    let mut index = match OpenOptions::new().read(true).write(true).open(&index_path) {
+    let dir = open_storage(base, relative, true)?.expect("created context directory");
+    let index_path = Path::new("context.idx");
+    let mut index = match open_regular(&dir, index_path, true, false) {
         Ok(file) => Some(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
@@ -574,8 +449,8 @@ pub(crate) fn checkpoint(
         let (virtual_offset, _) = read_index_entry(file, latest)?;
         let segment_id = virtual_offset / MAX_SEGMENT_BYTES;
         let offset = virtual_offset % MAX_SEGMENT_BYTES;
-        let path = dir.join(format!("context.{segment_id:06}.bin"));
-        let mut segment = File::open(&path)
+        let path = PathBuf::from(format!("context.{segment_id:06}.bin"));
+        let mut segment = open_regular(&dir, &path, false, false)
             .map_err(|error| ContextError::storage(format!("{}: {error}", path.display())))?;
         let (_, frame_bytes, _, _) = read_frame_header(&mut segment, offset, latest)?;
         let end = offset
@@ -595,22 +470,13 @@ pub(crate) fn checkpoint(
             0,
         )
     };
-    let segment_path = dir.join(format!("context.{target_segment:06}.bin"));
-    let (mut segment, segment_created) = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&segment_path)
-    {
+    let segment_path = PathBuf::from(format!("context.{target_segment:06}.bin"));
+    let (mut segment, segment_created) = match open_regular(&dir, &segment_path, true, false) {
         Ok(file) => (file, false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&segment_path)
-                .map_err(|error| {
-                    ContextError::storage(format!("{}: {error}", segment_path.display()))
-                })?,
+            open_regular(&dir, &segment_path, true, true).map_err(|error| {
+                ContextError::storage(format!("{}: {error}", segment_path.display()))
+            })?,
             true,
         ),
         Err(error) => {
@@ -654,16 +520,9 @@ pub(crate) fn checkpoint(
         .map_err(|error| ContextError::storage(format!("segment sync failed: {error}")))?;
 
     if index.is_none() {
-        index = Some(
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&index_path)
-                .map_err(|error| {
-                    ContextError::storage(format!("{}: {error}", index_path.display()))
-                })?,
-        );
+        index = Some(open_regular(&dir, index_path, true, true).map_err(|error| {
+            ContextError::storage(format!("{}: {error}", index_path.display()))
+        })?);
         sync_dir(&dir)?;
     }
 
@@ -689,17 +548,20 @@ pub(crate) fn checkpoint(
 
 #[allow(dead_code)]
 pub(crate) fn prune(
-    workspace: &Path,
+    base: &Dir,
+    relative: &str,
     cutoff_unix_time_s: u64,
     min_generations_to_keep: u64,
     mutation: &Mutex<()>,
 ) -> Result<(), ContextError> {
-    let dir = context_dir(workspace)?;
     let _guard = mutation
         .lock()
         .map_err(|_| ContextError::storage("mutation lock is poisoned"))?;
-    let index_path = dir.join("context.idx");
-    let mut index = match OpenOptions::new().read(true).write(true).open(&index_path) {
+    let Some(dir) = open_storage(base, relative, false)? else {
+        return Ok(());
+    };
+    let index_path = Path::new("context.idx");
+    let mut index = match open_regular(&dir, index_path, true, false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -773,8 +635,7 @@ pub(crate) fn prune(
     record_pruned_before_segment(&dir, keep_from_segment)?;
 
     let mut removed = false;
-    let entries = fs::read_dir(&dir)
-        .map_err(|error| ContextError::storage(format!("{}: {error}", dir.display())))?;
+    let entries = dir.entries().map_err(storage_error)?;
     for entry in entries {
         let entry = entry.map_err(|error| ContextError::storage(error.to_string()))?;
         let name = entry.file_name();
@@ -788,9 +649,7 @@ pub(crate) fn prune(
             continue;
         };
         if segment_id < keep_from_segment && segment_id < current_segment {
-            fs::remove_file(entry.path()).map_err(|error| {
-                ContextError::storage(format!("{}: {error}", entry.path().display()))
-            })?;
+            dir.remove_file(entry.file_name()).map_err(storage_error)?;
             removed = true;
         }
     }
@@ -803,7 +662,40 @@ pub(crate) fn prune(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{
+        fs::{self, OpenOptions},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    fn fixture(workspace: &Path) -> Dir {
+        Dir::open_ambient_dir(workspace, cap_std::ambient_authority()).unwrap()
+    }
+    fn context_dir(workspace: &Path) -> Result<PathBuf, ContextError> {
+        Ok(workspace.join(".rivet/context"))
+    }
+    fn read(workspace: &Path, generation: Option<u64>) -> Result<String, ContextError> {
+        super::read(&fixture(workspace), ".rivet/context", generation)
+    }
+    fn checkpoint(
+        workspace: &Path,
+        snapshot: &str,
+        mutation: &Mutex<()>,
+    ) -> Result<u64, ContextError> {
+        super::checkpoint(&fixture(workspace), ".rivet/context", snapshot, mutation)
+    }
+    fn prune(
+        workspace: &Path,
+        cutoff: u64,
+        keep: u64,
+        mutation: &Mutex<()>,
+    ) -> Result<(), ContextError> {
+        super::prune(
+            &fixture(workspace),
+            ".rivet/context",
+            cutoff,
+            keep,
+            mutation,
+        )
+    }
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
 
@@ -1133,6 +1025,110 @@ mod tests {
     }
 
     #[test]
+    fn storage_rejects_external_directory_and_file_links() {
+        use std::os::unix::fs::symlink;
+        let base = temp_workspace("confinement");
+        let project = base.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("sentinel");
+        fs::write(&sentinel, b"unchanged").unwrap();
+        let mutation = Mutex::new(());
+        symlink(&outside, project.join(".rivet")).unwrap();
+        assert!(checkpoint(&project, "GEN\t0\nG\tfirst\n", &mutation).is_err());
+        assert!(!outside.join("context").exists());
+        fs::remove_file(project.join(".rivet")).unwrap();
+        let local = project.join("local");
+        fs::create_dir(&local).unwrap();
+        symlink(&local, project.join(".rivet")).unwrap();
+        assert!(checkpoint(&project, "GEN\t0\nG\tfirst\n", &mutation).is_err());
+        assert!(!local.join("context").exists());
+        fs::remove_file(project.join(".rivet")).unwrap();
+        let storage = project.join(".rivet/context");
+        fs::create_dir_all(&storage).unwrap();
+        for hard in [false, true] {
+            for name in ["context.idx", "context.000000.bin"] {
+                let target = storage.join(name);
+                if hard {
+                    fs::hard_link(&sentinel, &target).unwrap();
+                } else {
+                    symlink(&sentinel, &target).unwrap();
+                }
+                assert!(checkpoint(&project, "GEN\t0\nG\tfirst\n", &mutation).is_err());
+                if name == "context.idx" {
+                    assert!(read(&project, None).is_err());
+                }
+                assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
+                fs::remove_file(target).unwrap();
+            }
+        }
+        assert_eq!(
+            checkpoint(&project, "GEN\t0\nG\tfirst\n", &mutation).unwrap(),
+            1
+        );
+        assert_eq!(read(&project, None).unwrap(), "GEN\t1\nG\tfirst\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn runtime_metadata_cannot_add_external_authority() {
+        use std::os::unix::fs::symlink;
+        let base = temp_workspace("metadata");
+        let workspace = base.join("workspace");
+        let project = workspace.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let root = fixture(&workspace);
+        let canonical = fs::canonicalize(&workspace).unwrap();
+        let marker = project.join(".git");
+        fs::write(&marker, format!("gitdir: {}\n", outside.display())).unwrap();
+        assert!(resolve(&root, &canonical, Path::new("project"), None).is_err());
+        fs::write(&marker, "gitdir: ../../outside\n").unwrap();
+        assert!(resolve(&root, &canonical, Path::new("project"), None).is_err());
+        fs::remove_file(&marker).unwrap();
+        symlink(&outside, &marker).unwrap();
+        assert!(resolve(&root, &canonical, Path::new("project"), None).is_err());
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("commondir"), format!("{}\n", outside.display())).unwrap();
+        assert!(resolve(&root, &canonical, Path::new("project"), None).is_err());
+        fs::write(marker.join("commondir"), "../../../outside\n").unwrap();
+        assert!(resolve(&root, &canonical, Path::new("project"), None).is_err());
+        fs::remove_file(marker.join("commondir")).unwrap();
+        let (dir, relative) = resolve(&root, &canonical, Path::new("project"), None).unwrap();
+        super::checkpoint(&dir, relative, "GEN\t0\nG\tlocal\n", &Mutex::new(())).unwrap();
+        assert!(marker.join("rivet/context/context.idx").is_file());
+        assert!(!outside.join("rivet").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn startup_common_capability_is_not_redirected_by_marker_changes() {
+        let base = temp_workspace("startup-capability");
+        let workspace = base.join("workspace");
+        let common = base.join("common");
+        let outside = base.join("outside");
+        for path in [&workspace, &common, &outside] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let root = fixture(&workspace);
+        let grant = fixture(&common);
+        let canonical = fs::canonicalize(&workspace).unwrap();
+        fs::write(
+            workspace.join(".git"),
+            format!("gitdir: {}\n", outside.display()),
+        )
+        .unwrap();
+        let (dir, relative) = resolve(&root, &canonical, Path::new("."), Some(&grant)).unwrap();
+        super::checkpoint(&dir, relative, "GEN\t0\nG\tstable\n", &Mutex::new(())).unwrap();
+        assert!(common.join("rivet/context/context.idx").is_file());
+        assert!(!outside.join("rivet").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn git_worktrees_share_common_context_directory() {
         let root = temp_workspace("worktree");
         let common = root.join("repo.git");
@@ -1143,9 +1139,40 @@ mod tests {
         fs::write(workspace.join(".git"), "gitdir: ../repo.git/worktrees/w1\n").unwrap();
         fs::write(git_dir.join("commondir"), "../..\n").unwrap();
 
+        let root_dir = fixture(&root);
+        let canonical_root = fs::canonicalize(&root).unwrap();
+        let (dir, relative) = resolve(&root_dir, &canonical_root, Path::new("w1"), None).unwrap();
+        super::checkpoint(&dir, relative, "GEN\t0\nG\tshared\n", &Mutex::new(())).unwrap();
+        assert!(common.join("rivet/context/context.idx").is_file());
         assert_eq!(
-            context_dir(&workspace).unwrap(),
-            fs::canonicalize(&common).unwrap().join("rivet/context")
+            super::read(&dir, relative, None).unwrap(),
+            "GEN\t1\nG\tshared\n"
+        );
+        let second = root.join("w2");
+        let second_git = common.join("worktrees/w2");
+        fs::create_dir_all(&second).unwrap();
+        fs::create_dir_all(&second_git).unwrap();
+        fs::write(second.join(".git"), "gitdir: ../repo.git/worktrees/w2\n").unwrap();
+        fs::write(second_git.join("commondir"), "../..\n").unwrap();
+        let (second_dir, relative) =
+            resolve(&root_dir, &canonical_root, Path::new("w2"), None).unwrap();
+        assert_eq!(
+            super::read(&second_dir, relative, None).unwrap(),
+            "GEN\t1\nG\tshared\n"
+        );
+        assert_eq!(
+            super::checkpoint(
+                &second_dir,
+                relative,
+                "GEN\t1\nG\tsecond\n",
+                &Mutex::new(())
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            super::read(&dir, relative, None).unwrap(),
+            "GEN\t2\nG\tsecond\n"
         );
         let _ = fs::remove_dir_all(root);
     }

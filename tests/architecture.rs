@@ -139,7 +139,12 @@ fn session_builds_parallel_command_arrays_directly() {
 #[test]
 fn context_core_stays_flat_and_mcp_free() {
     let context = fs::read_to_string(root().join("src/context.rs")).unwrap();
-    let production = production_prefix(&context);
+    let format = fs::read_to_string(root().join("src/context_format.rs")).unwrap();
+    let production = format!(
+        "{}\n{}",
+        production_prefix(&context),
+        production_prefix(&format)
+    );
     for banned in [
         "serde",
         "serde_json",

@@ -78,50 +78,54 @@ fn context_result(value: Result<String, context::ContextError>) -> CallToolResul
 
 static FILE_MUTATION: Mutex<()> = Mutex::new(());
 
-fn project_root(project: &str) -> Result<std::path::PathBuf, context::ContextError> {
+fn project_storage(
+    project: &str,
+) -> Result<(cap_std::fs::Dir, &'static str), context::ContextError> {
     let path = std::path::Path::new(project);
-    let (root, relative) =
-        config::root_for(config::session(), path).ok_or_else(|| context::ContextError {
-            code: "INVALID_CONTEXT",
-            message: "project must be an absolute path inside the workspace".into(),
-        })?;
+    let config = config::session();
+    let (root, relative) = config::root_for(config, path).ok_or_else(|| context::ContextError {
+        code: "INVALID_CONTEXT",
+        message: "project must be an absolute path inside the workspace".into(),
+    })?;
     let relative = if relative.as_os_str().is_empty() {
         std::path::Path::new(".")
     } else {
         relative
     };
-    root.dir
-        .open_dir(relative)
+    let project = root
+        .dir
+        .canonicalize(relative)
         .map_err(|_| context::ContextError {
             code: "INVALID_CONTEXT",
             message: "project directory is unavailable or escapes the workspace".into(),
         })?;
-
-    let project = root.path.join(relative);
-    let has_git_marker = |path: &std::path::Path| {
-        let marker = path.join(".git");
-        marker.is_dir() || marker.is_file()
-    };
+    root.dir
+        .open_dir(&project)
+        .map_err(|_| context::ContextError {
+            code: "INVALID_CONTEXT",
+            message: "project directory is unavailable or escapes the workspace".into(),
+        })?;
+    let has_git_marker =
+        |path: &std::path::Path| root.dir.symlink_metadata(path.join(".git")).is_ok();
     if !has_git_marker(&project) {
         let mut ancestor = project.parent();
         while let Some(path) = ancestor {
-            if !path.starts_with(&root.path) {
-                break;
-            }
             if has_git_marker(path) {
                 return Err(context::ContextError {
                     code: "INVALID_CONTEXT",
                     message: "Git project must point to the repository root".into(),
                 });
             }
-            if path == root.path {
-                break;
-            }
             ancestor = path.parent();
         }
     }
 
-    Ok(project)
+    context::resolve(
+        &root.dir,
+        &root.path,
+        &project,
+        config.git_common.as_ref().map(|root| &root.dir),
+    )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -530,8 +534,8 @@ impl Rivet {
     ) -> CallToolResult {
         context_result(
             tokio::task::spawn_blocking(move || {
-                let project = project_root(&request.project)?;
-                context::read(&project, request.generation)
+                let (base, relative) = project_storage(&request.project)?;
+                context::read(&base, relative, request.generation)
             })
             .await
             .unwrap_or_else(|_| {
@@ -552,8 +556,8 @@ impl Rivet {
     ) -> CallToolResult {
         context_result(
             tokio::task::spawn_blocking(move || {
-                let project = project_root(&request.project)?;
-                context::checkpoint(&project, &request.snapshot, &FILE_MUTATION)
+                let (base, relative) = project_storage(&request.project)?;
+                context::checkpoint(&base, relative, &request.snapshot, &FILE_MUTATION)
                     .map(|generation| format!("GEN\t{generation}\n"))
             })
             .await
@@ -694,6 +698,13 @@ mod direct_tests {
             let content = &value["result"]["structuredContent"];
             assert_eq!(content.get("current_session_id"), Some(&Value::Null));
         }
+    }
+
+    #[test]
+    fn project_storage_accepts_workspace_root() {
+        let config = crate::config::test_session();
+        let (_, relative) = project_storage(config.root.path.to_str().unwrap()).unwrap();
+        assert_eq!(relative, ".rivet/context");
     }
 
     #[tokio::test]
