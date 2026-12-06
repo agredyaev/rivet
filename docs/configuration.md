@@ -61,7 +61,7 @@ MCP command requests cannot provide environment overrides.
 | Default command timeout | 120,000 ms (2 minutes) |
 | Maximum command timeout | 1,800,000 ms (30 minutes) |
 
-Completed retained entries do not consume live-process capacity. The 128 slots reserve up to 512 MiB of stdout/stderr buffer capacity in total (2 MiB per stream per slot); actual resident memory depends on allocation and captured output. `run_command` submits a managed process and returns immediately. `start_process` keeps stdin available. Request-specific timeouts must be positive and cannot exceed the built-in maximum.
+Completed retained entries do not consume live-process capacity. Output buffers start empty and grow on demand, up to 2 MiB per stream. Allocated capacity is reused when a slot is recycled. The maximum combined buffer capacity is 512 MiB across 128 slots; this is not allocated at initialization. `run_command` submits a managed process and returns immediately. `start_process` keeps stdin available. Request-specific timeouts must be positive and cannot exceed the built-in maximum.
 
 ## Startup validation
 

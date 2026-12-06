@@ -9,7 +9,8 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let cap = (data[0] as usize) + 1;
-    let mut buffer = Buffer::with_capacity(cap);
+    let mut buffer = Buffer::default();
+    assert_eq!(buffer.capacity(), 0);
     let mut captured = Vec::with_capacity(cap);
     let mut total = 0_u64;
     let mut cursor = 1_usize;
@@ -37,6 +38,8 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(buffer.total(), total);
                 assert_eq!(buffer.len(), captured.len());
                 assert!(buffer.len() <= cap);
+                assert!(buffer.capacity() >= buffer.len());
+                assert!(buffer.capacity() <= cap);
             }
             1 => {
                 if cursor + 1 >= data.len() {
@@ -70,12 +73,13 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(result.unwrap(), expected);
             }
             _ => {
+                let capacity = buffer.capacity();
                 buffer.reset();
                 captured.clear();
                 total = 0;
                 assert_eq!(buffer.total(), 0);
                 assert_eq!(buffer.len(), 0);
-                assert!(buffer.capacity() >= cap);
+                assert_eq!(buffer.capacity(), capacity);
             }
         }
     }

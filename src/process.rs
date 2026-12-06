@@ -109,14 +109,7 @@ fn process_state_new(stdout_cap: usize, stderr_cap: usize) -> ProcessState {
     let (state_event, _) = watch::channel(());
     ProcessState {
         arrays: Mutex::new(process_arrays_new()),
-        output_stream: std::array::from_fn(|index| {
-            let cap = if index % STREAMS_PER_PROCESS == 0 {
-                stdout_cap
-            } else {
-                stderr_cap
-            };
-            Mutex::new(Buffer::with_capacity(cap))
-        }),
+        output_stream: std::array::from_fn(|_| Mutex::new(Buffer::default())),
         stdin: std::array::from_fn(|_| AsyncMutex::new(None)),
         epoch: Instant::now(),
         state_event,
@@ -1063,8 +1056,14 @@ mod tests {
     }
 
     #[test]
-    fn output_buffers_reuse_preallocated_capacity() {
+    fn output_buffers_allocate_on_demand_and_reuse_capacity() {
         let state = process_state_new(1024, 1024);
+        assert!(
+            state
+                .output_stream
+                .iter()
+                .all(|stream| stream.lock().unwrap().capacity() == 0)
+        );
         output_append(&state, 2, false, b"abc");
 
         let before = state.output_stream[output_index(2, false)]
@@ -1077,8 +1076,23 @@ mod tests {
             .unwrap()
             .capacity();
 
-        assert_eq!(before, 1024);
-        assert_eq!(after, 1024);
+        assert_eq!(before, 3);
+        assert_eq!(after, before);
+        assert_eq!(
+            state.output_stream[output_index(2, true)]
+                .lock()
+                .unwrap()
+                .capacity(),
+            0
+        );
+        assert_eq!(
+            state.output_stream[output_index(3, false)]
+                .lock()
+                .unwrap()
+                .capacity(),
+            0
+        );
+        assert_eq!(output_totals(&state, 2), (0, 0, false));
     }
 
     #[test]
