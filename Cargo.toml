@@ -5,16 +5,16 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 cap-std = "=4.0.3"
 httpdate = "=1.0.3"
-libc = "=0.2.190"
-rmcp = { version = "=3.10.0", default-features = false, features = ["server", "macros", "transport-io"] }
+libc = "=0.2.191"
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "macros", "transport-io"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2"] }
 schemars = "=1.2.3"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 tokio = { version = "=1.54.1", features = ["rt", "macros", "io-std", "io-util", "process", "signal", "sync", "time"] }
 
 [profile.release]
