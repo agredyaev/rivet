@@ -146,12 +146,15 @@ fn check_sha(
         }
         hash.update(&chunk[..count]);
     }
-    if hash
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if !hash
         .finalize()
         .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>()
-        != expected.to_ascii_lowercase()
+        .zip(expected.as_bytes().as_chunks::<2>().0)
+        .all(|(&byte, pair)| {
+            HEX[(byte >> 4) as usize] == pair[0].to_ascii_lowercase()
+                && HEX[(byte & 15) as usize] == pair[1].to_ascii_lowercase()
+        })
     {
         return Err(Fault::new(
             "FILE_CHANGED",
@@ -238,32 +241,37 @@ pub fn read(config: &Config, request: ReadRequest) -> Result<Value, Fault> {
     }
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| io_error("failed to seek file", e))?;
-    let mut data = Vec::with_capacity(limit.saturating_add(4));
-    file.take(limit as u64 + 4)
+    let mut data = Vec::with_capacity((size - offset).min(limit as u64) as usize);
+    file.take(limit as u64)
         .read_to_end(&mut data)
         .map_err(|e| io_error("failed to read file", e))?;
-    let mut end = data.len().min(limit);
-    while end > 0
-        && std::str::from_utf8(&data[..end])
-            .is_err_and(|e| e.error_len().is_none() && e.valid_up_to() < end)
-    {
-        end -= 1;
-    }
-    let text = std::str::from_utf8(&data[..end]).map_err(|_| {
-        Fault::new(
+    let text = bounded_utf8(data)?;
+    let next_offset = offset + text.len() as u64;
+    let mut value = json!({"next_offset": next_offset, "eof": next_offset >= size});
+    value["text"] = Value::String(text);
+    Ok(value)
+}
+
+fn bounded_utf8(data: Vec<u8>) -> Result<String, Fault> {
+    match String::from_utf8(data) {
+        Ok(text) => Ok(text),
+        Err(error) if error.utf8_error().error_len().is_none() => {
+            let end = error.utf8_error().valid_up_to();
+            if end == 0 {
+                return Err(Fault::new(
+                    "OUTPUT_LIMIT",
+                    "read limit cannot hold the next UTF-8 character",
+                ));
+            }
+            let mut data = error.into_bytes();
+            data.truncate(end);
+            Ok(String::from_utf8(data).expect("validated UTF-8 prefix"))
+        }
+        Err(_) => Err(Fault::new(
             "INVALID_REQUEST",
             "file contains invalid UTF-8 or offset splits a character",
-        )
-    })?;
-    if end == 0 && !data.is_empty() {
-        return Err(Fault::new(
-            "OUTPUT_LIMIT",
-            "read limit cannot hold the next UTF-8 character",
-        ));
+        )),
     }
-    Ok(
-        json!({"text": text, "next_offset": offset + end as u64, "eof": offset + end as u64 >= size}),
-    )
 }
 
 fn atomic_install(
@@ -413,4 +421,70 @@ pub fn replace(config: &Config, request: ReplaceRequest) -> Result<Value, Fault>
         .permissions();
     atomic_install(&parent, &name, output.as_bytes(), Some(permissions))?;
     Ok(json!({"occurrences": occurrences, "bytes_written": output.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_utf8_preserves_complete_prefix_and_rejects_bad_bytes() {
+        for (input, expected) in [
+            (vec![], ""),
+            (b"abc".to_vec(), "abc"),
+            ("aé".as_bytes().to_vec(), "aé"),
+            (vec![b'a', 0xc3], "a"),
+            (vec![b'a', 0xf0, 0x9f, 0x98], "a"),
+        ] {
+            assert_eq!(
+                bounded_utf8(input).unwrap_or_else(|_| panic!("valid prefix")),
+                expected
+            );
+        }
+        for (input, code) in [
+            (vec![0xc3], "OUTPUT_LIMIT"),
+            (vec![0xa9], "INVALID_REQUEST"),
+            (vec![b'a', 0xff], "INVALID_REQUEST"),
+        ] {
+            let error = bounded_utf8(input).unwrap_err();
+            assert_eq!(serde_json::to_value(error).unwrap()["code"], code);
+        }
+    }
+
+    #[test]
+    fn read_and_sha_respect_offsets_utf8_and_case() {
+        let config = crate::config::test_session();
+        let name = "filesystem-read-sha-test";
+        let path = config.root.path.join(name);
+        std::fs::write(&path, "aé😀z").unwrap();
+        let request = |offset, limit| ReadRequest {
+            path: path.to_str().unwrap().into(),
+            offset: Some(offset),
+            limit: Some(limit),
+        };
+        let row = read(config, request(0, 2)).unwrap_or_else(|_| panic!("read"));
+        assert_eq!(row, json!({"text":"a","next_offset":1,"eof":false}));
+        let row = read(config, request(1, 6)).unwrap_or_else(|_| panic!("read"));
+        assert_eq!(row, json!({"text":"é😀","next_offset":7,"eof":false}));
+        let row = read(config, request(7, 1)).unwrap_or_else(|_| panic!("read"));
+        assert_eq!(row, json!({"text":"z","next_offset":8,"eof":true}));
+        assert_eq!(
+            serde_json::to_value(read(config, request(2, 1)).unwrap_err()).unwrap()["code"],
+            "INVALID_REQUEST"
+        );
+        assert_eq!(
+            serde_json::to_value(read(config, request(1, 1)).unwrap_err()).unwrap()["code"],
+            "OUTPUT_LIMIT"
+        );
+        let digest = Sha256::digest("aé😀z".as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let mut file = config.root.dir.open(name).unwrap();
+        assert!(check_sha(Some(&mut file), Some(&digest)).is_ok());
+        assert!(check_sha(Some(&mut file), Some(&digest.to_ascii_uppercase())).is_ok());
+        assert!(check_sha(Some(&mut file), Some(&"0".repeat(64))).is_err());
+        assert!(check_sha(Some(&mut file), Some("invalid")).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 }

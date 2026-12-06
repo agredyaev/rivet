@@ -12,7 +12,10 @@ use crate::{
     mcp::Fault,
     profile,
 };
-use rivet::output_buffer::{Buffer, OutputSlice, SliceError};
+use rivet::{
+    mcp_wire::{EMPTY_SESSION_ID, SessionId, session_id_str},
+    output_buffer::{Buffer, OutputSlice, SliceError},
+};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -57,6 +60,7 @@ struct ProcessArrays {
     // Any other result => completed.
     process_id: [u64; PROCESS_SLOTS],
     process_command: [CommandId; PROCESS_SLOTS],
+    process_session_id: [SessionId; PROCESS_SLOTS],
     process_pgid: [u32; PROCESS_SLOTS],
 
     // Running => monotonic start ns relative to ProcessState::epoch.
@@ -93,6 +97,7 @@ fn process_arrays_new() -> ProcessArrays {
     ProcessArrays {
         process_id: [0; PROCESS_SLOTS],
         process_command: [COMMAND_ID_ZERO; PROCESS_SLOTS],
+        process_session_id: [EMPTY_SESSION_ID; PROCESS_SLOTS],
         process_pgid: [0; PROCESS_SLOTS],
         process_time_ns: [0; PROCESS_SLOTS],
         process_result: [RESULT_RUNNING; PROCESS_SLOTS],
@@ -104,14 +109,7 @@ fn process_state_new(stdout_cap: usize, stderr_cap: usize) -> ProcessState {
     let (state_event, _) = watch::channel(());
     ProcessState {
         arrays: Mutex::new(process_arrays_new()),
-        output_stream: std::array::from_fn(|index| {
-            let cap = if index % STREAMS_PER_PROCESS == 0 {
-                stdout_cap
-            } else {
-                stderr_cap
-            };
-            Mutex::new(Buffer::with_capacity(cap))
-        }),
+        output_stream: std::array::from_fn(|_| Mutex::new(Buffer::default())),
         stdin: std::array::from_fn(|_| AsyncMutex::new(None)),
         epoch: Instant::now(),
         state_event,
@@ -147,6 +145,9 @@ fn process_is_completed(arrays: &ProcessArrays, slot: usize) -> bool {
 }
 
 fn process_slot(arrays: &ProcessArrays, id: u64) -> Option<usize> {
+    if id == 0 {
+        return None;
+    }
     arrays
         .process_id
         .iter()
@@ -167,6 +168,7 @@ fn oldest_completed_slot(arrays: &ProcessArrays) -> Option<usize> {
 
 fn clear_process_slot(arrays: &mut ProcessArrays, slot: usize) {
     arrays.process_id[slot] = 0;
+    arrays.process_session_id[slot] = EMPTY_SESSION_ID;
 }
 
 #[inline]
@@ -273,6 +275,7 @@ fn reserve_process_slot(
     state: &ProcessState,
     max_running: usize,
     command: CommandId,
+    session_id: &SessionId,
 ) -> Result<(ProcessId, usize), Fault> {
     let mut arrays = state.arrays.lock().unwrap();
     if process_running_count(&arrays) >= max_running {
@@ -286,16 +289,16 @@ fn reserve_process_slot(
         .or_else(|| oldest_completed_slot(&arrays))
         .ok_or_else(|| Fault::new("PROCESS_LIMIT", "process registry is full"))?;
 
-    output_reset(state, slot);
-
     let id = arrays.next_id;
     arrays.next_id = arrays
         .next_id
         .checked_add(1)
         .ok_or_else(|| Fault::new("PROCESS_LIMIT", "process IDs exhausted"))?;
 
+    output_reset(state, slot);
     arrays.process_id[slot] = id;
     arrays.process_command[slot] = command;
+    arrays.process_session_id[slot] = *session_id;
     arrays.process_pgid[slot] = 0;
     arrays.process_time_ns[slot] = process_now_ns(state);
     arrays.process_result[slot] = RESULT_RUNNING;
@@ -368,6 +371,7 @@ async fn spawn_process(
     config: &Config,
     request: CommandRequest,
     input_mode: InputMode,
+    session_id: &SessionId,
 ) -> Result<ProcessId, Fault> {
     let state = runtime_state();
     let profiling = profile::enabled();
@@ -385,7 +389,7 @@ async fn spawn_process(
     }
 
     let registry_started = profiling.then(Instant::now);
-    let (id, slot) = reserve_process_slot(state, MAX_RUNNING_PROCESSES, command_id)?;
+    let (id, slot) = reserve_process_slot(state, MAX_RUNNING_PROCESSES, command_id, session_id)?;
     let registry_us = registry_started
         .as_ref()
         .map(|started| started.elapsed().as_micros());
@@ -412,8 +416,6 @@ async fn spawn_process(
         release_reserved_process(state, id, slot);
         return Err(Fault::new("SPAWN_ERROR", "spawned child has no process ID"));
     };
-    set_process_pgid(state, id, slot, pid);
-
     profile::event(|| {
         json!({
             "event": "process_spawn",
@@ -431,11 +433,12 @@ async fn spawn_process(
 
     if matches!(input_mode, InputMode::Piped) {
         *state.stdin[slot].lock().await = child.stdin.take();
-        state.state_event.send_replace(());
     } else {
         let _ = child.stdin.take();
     }
 
+    // A nonzero pgid publishes the fully initialized process, including stdin.
+    set_process_pgid(state, id, slot, pid);
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
@@ -529,11 +532,11 @@ async fn supervise_process<Stdout, Stderr>(
     }
 
     let output_join_started = profiling.then(Instant::now);
-    let (stdout_first_read_us, stderr_first_read_us) = if final_result == RESULT_TIMED_OUT {
-        outputs.await.unwrap_or((None, None))
+    let output_result = if final_result == RESULT_TIMED_OUT {
+        None
     } else {
         tokio::select! {
-            result = &mut outputs => result.unwrap_or((None, None)),
+            result = &mut outputs => Some(result.unwrap_or((None, None))),
             _ = tokio::time::sleep_until(deadline) => {
                 final_result = RESULT_TIMED_OUT;
                 let terminate_started = profiling.then(Instant::now);
@@ -544,9 +547,13 @@ async fn supervise_process<Stdout, Stderr>(
                         .map(|started| started.elapsed().as_micros())
                         .unwrap_or(0)
                 );
-                outputs.await.unwrap_or((None, None))
+                None
             }
         }
+    };
+    let (stdout_first_read_us, stderr_first_read_us) = match output_result {
+        Some(result) => result,
+        None => finish_timed_out_output(&mut outputs).await,
     };
     let output_join_us = output_join_started
         .as_ref()
@@ -605,18 +612,47 @@ async fn supervise_process<Stdout, Stderr>(
     });
 }
 
-pub async fn submit(config: &Config, request: CommandRequest) -> Result<serde_json::Value, Fault> {
-    let id = spawn_process(config, request, InputMode::Closed).await?;
+async fn finish_timed_out_output(
+    outputs: &mut tokio::task::JoinHandle<(Option<u64>, Option<u64>)>,
+) -> (Option<u64>, Option<u64>) {
+    match tokio::time::timeout(Duration::from_secs(1), &mut *outputs).await {
+        Ok(result) => result.unwrap_or((None, None)),
+        Err(_) => {
+            outputs.abort();
+            // The drain must be stopped before this slot can be reused.
+            let _ = outputs.await;
+            (None, None)
+        }
+    }
+}
+
+pub async fn submit(
+    config: &Config,
+    request: CommandRequest,
+    session_id: &SessionId,
+) -> Result<serde_json::Value, Fault> {
+    let id = spawn_process(config, request, InputMode::Closed, session_id).await?;
     Ok(json!({"process_id": id.0}))
 }
 
-pub async fn start(config: &Config, request: CommandRequest) -> Result<serde_json::Value, Fault> {
-    let id = spawn_process(config, request, InputMode::Piped).await?;
+pub async fn start(
+    config: &Config,
+    request: CommandRequest,
+    session_id: &SessionId,
+) -> Result<serde_json::Value, Fault> {
+    let id = spawn_process(config, request, InputMode::Piped, session_id).await?;
     Ok(json!({"process_id": id.0}))
 }
 
-pub fn list(config: &Config) -> serde_json::Value {
-    let state = runtime_state();
+pub fn list(config: &Config, current_session_id: &SessionId) -> serde_json::Value {
+    list_state(runtime_state(), config, current_session_id)
+}
+
+fn list_state(
+    state: &ProcessState,
+    config: &Config,
+    current_session_id: &SessionId,
+) -> serde_json::Value {
     let arrays = state.arrays.lock().unwrap();
     let now_ns = process_now_ns(state);
     let mut slots = [0_usize; PROCESS_SLOTS];
@@ -637,6 +673,7 @@ pub fn list(config: &Config) -> serde_json::Value {
         if process_is_running(&arrays, slot) {
             running.push(json!({
                 "process_id": arrays.process_id[slot],
+                "session_id": session_id_str(&arrays.process_session_id[slot]),
                 "command": command_name(config, arrays.process_command[slot]),
                 "duration_ms": now_ns.saturating_sub(arrays.process_time_ns[slot]) / 1_000_000,
                 "stdout_bytes": stdout_bytes,
@@ -646,6 +683,7 @@ pub fn list(config: &Config) -> serde_json::Value {
         } else {
             completed.push(json!({
                 "process_id": arrays.process_id[slot],
+                "session_id": session_id_str(&arrays.process_session_id[slot]),
                 "command": command_name(config, arrays.process_command[slot]),
                 "duration_ms": arrays.process_time_ns[slot] / 1_000_000,
                 "exit_code": (arrays.process_result[slot] >= 0).then_some(arrays.process_result[slot]),
@@ -659,6 +697,7 @@ pub fn list(config: &Config) -> serde_json::Value {
     }
 
     json!({
+        "current_session_id": session_id_str(current_session_id),
         "running": running,
         "completed": completed,
     })
@@ -703,6 +742,16 @@ pub async fn input(
     max: usize,
     timeout_ms: u64,
 ) -> Result<serde_json::Value, Fault> {
+    input_state(runtime_state(), id, text, max, timeout_ms).await
+}
+
+async fn input_state(
+    state: &ProcessState,
+    id: u64,
+    text: &str,
+    max: usize,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, Fault> {
     if text.len() > max {
         return Err(Fault::new(
             "OUTPUT_LIMIT",
@@ -710,8 +759,8 @@ pub async fn input(
         ));
     }
 
-    let state = runtime_state();
     let mut state_event = state.state_event.subscribe();
+    let deadline = TokioInstant::now() + Duration::from_millis(timeout_ms);
     loop {
         let slot = {
             let arrays = state.arrays.lock().unwrap();
@@ -720,8 +769,10 @@ pub async fn input(
             })?
         };
 
-        let mut stdin = state.stdin[slot].lock().await;
-        {
+        let mut stdin = tokio::time::timeout_at(deadline, state.stdin[slot].lock())
+            .await
+            .map_err(|_| Fault::new("COMMAND_TIMEOUT", "process stdin write timed out"))?;
+        let published = {
             let arrays = state.arrays.lock().unwrap();
             if arrays.process_id[slot] != id || !process_is_running(&arrays, slot) {
                 return Err(Fault::new(
@@ -729,27 +780,32 @@ pub async fn input(
                     "process ID is unknown, completed, or was evicted",
                 ));
             }
-        }
+            arrays.process_pgid[slot] != 0
+        };
 
         if let Some(pipe) = stdin.as_mut() {
-            tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
-                pipe.write_all(text.as_bytes()),
-            )
-            .await
-            .map_err(|_| Fault::new("COMMAND_TIMEOUT", "process stdin write timed out"))?
-            .map_err(|error| {
-                Fault::with(
-                    "IO_ERROR",
-                    "process stdin write failed",
-                    json!({"error": error.to_string()}),
-                )
-            })?;
+            tokio::time::timeout_at(deadline, pipe.write_all(text.as_bytes()))
+                .await
+                .map_err(|_| Fault::new("COMMAND_TIMEOUT", "process stdin write timed out"))?
+                .map_err(|error| {
+                    Fault::with(
+                        "IO_ERROR",
+                        "process stdin write failed",
+                        json!({"error": error.to_string()}),
+                    )
+                })?;
             return Ok(json!({"bytes_written": text.len()}));
         }
 
+        if published {
+            return Err(Fault::new("INVALID_REQUEST", "process has no open stdin"));
+        }
         drop(stdin);
-        if state_event.changed().await.is_err() {
+        if tokio::time::timeout_at(deadline, state_event.changed())
+            .await
+            .map_err(|_| Fault::new("COMMAND_TIMEOUT", "process stdin write timed out"))?
+            .is_err()
+        {
             return Err(Fault::new("IO_ERROR", "process state watcher stopped"));
         }
     }
@@ -888,6 +944,177 @@ mod tests {
     use super::*;
 
     #[test]
+    fn zero_id_never_matches_an_empty_slot() {
+        let arrays = process_arrays_new();
+        assert_eq!(process_slot(&arrays, 0), None);
+    }
+
+    #[test]
+    fn exhausted_id_does_not_clear_retained_output() {
+        let state = process_state_new(16, 16);
+        for _ in 0..PROCESS_SLOTS {
+            let (id, slot) =
+                reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &EMPTY_SESSION_ID)
+                    .unwrap();
+            output_append(&state, slot, false, b"saved");
+            complete_process(&state, id, slot, 0).unwrap();
+        }
+        state.arrays.lock().unwrap().next_id = u64::MAX;
+        assert!(
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &EMPTY_SESSION_ID,)
+                .is_err()
+        );
+        assert_eq!(output_totals(&state, 0), (5, 0, false));
+    }
+
+    #[tokio::test]
+    async fn stdin_closed_and_unpublished_slots_return_bounded_errors() {
+        let state = process_state_new(16, 16);
+        let (id, slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &EMPTY_SESSION_ID)
+                .unwrap();
+        // An unpublished reservation cannot make stdin wait without a deadline.
+        let error = input_state(&state, id.0, "x", 16, 10).await.unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["code"],
+            "COMMAND_TIMEOUT"
+        );
+        set_process_pgid(&state, id, slot, 123);
+        let error = input_state(&state, id.0, "x", 16, 10).await.unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["code"],
+            "INVALID_REQUEST"
+        );
+        let _guard = state.stdin[slot].lock().await;
+        let error = input_state(&state, id.0, "x", 16, 10).await.unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["code"],
+            "COMMAND_TIMEOUT"
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_output_is_aborted_before_slot_reuse() {
+        let mut task = tokio::spawn(std::future::pending::<(Option<u64>, Option<u64>)>());
+        assert_eq!(finish_timed_out_output(&mut task).await, (None, None));
+        assert!(task.is_finished());
+    }
+
+    #[test]
+    fn session_id_survives_completion_and_is_cleared_on_slot_reuse() {
+        let state = process_state_new(16, 16);
+        let config = crate::config::build_test_config(
+            crate::config::test_session().root.path.clone(),
+            vec!["true".into()],
+            vec!["/usr/bin/true".into()],
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+        let a = rivet::mcp_wire::session_id(Some(&json!("chat-a")));
+        let b = rivet::mcp_wire::session_id(Some(&json!("chat-b")));
+        let (first, first_slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &a).unwrap();
+        let (second, second_slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &b).unwrap();
+        let snapshot = list_state(&state, &config, &b);
+        assert_eq!(snapshot["current_session_id"], "chat-b");
+        assert_eq!(snapshot["running"][0]["session_id"], "chat-a");
+        assert_eq!(snapshot["running"][1]["session_id"], "chat-b");
+        assert_eq!(snapshot["running"][0]["process_id"], first.0);
+        assert_eq!(snapshot["running"][1]["process_id"], second.0);
+        complete_process(&state, first, first_slot, RESULT_TIMED_OUT).unwrap();
+        complete_process(&state, second, second_slot, RESULT_STOPPED).unwrap();
+        let snapshot = list_state(&state, &config, &EMPTY_SESSION_ID);
+        assert_eq!(snapshot["current_session_id"], serde_json::Value::Null);
+        assert_eq!(snapshot["completed"][0]["session_id"], "chat-a");
+        assert_eq!(snapshot["completed"][1]["session_id"], "chat-b");
+        assert_eq!(snapshot["completed"][0]["timed_out"], true);
+        assert_eq!(snapshot["completed"][1]["stopped"], true);
+        {
+            let arrays = state.arrays.lock().unwrap();
+            assert_eq!(arrays.process_session_id[first_slot], a);
+            assert_eq!(arrays.process_session_id[second_slot], b);
+        }
+        for _ in 2..PROCESS_SLOTS {
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &b).unwrap();
+        }
+        let (reused, slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &EMPTY_SESSION_ID)
+                .unwrap();
+        assert_eq!(slot, first_slot);
+        assert_eq!(
+            state.arrays.lock().unwrap().process_session_id[slot],
+            EMPTY_SESSION_ID
+        );
+        let snapshot = list_state(&state, &config, &a);
+        let row = snapshot["running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["process_id"] == reused.0)
+            .unwrap();
+        assert_eq!(row.get("session_id"), Some(&serde_json::Value::Null));
+        release_reserved_process(&state, reused, slot);
+        let (rollback, slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &b).unwrap();
+        release_reserved_process(&state, rollback, slot);
+        let arrays = state.arrays.lock().unwrap();
+        assert_eq!(arrays.process_id[slot], 0);
+        assert_eq!(arrays.process_session_id[slot], EMPTY_SESSION_ID);
+        assert_eq!(arrays.process_session_id[second_slot], b);
+    }
+
+    #[test]
+    fn retention_capacity_preserves_live_limit_and_evicts_only_completed() {
+        let state = process_state_new(1, 1);
+        let session = EMPTY_SESSION_ID;
+        let mut live = [(ProcessId(0), 0); MAX_RUNNING_PROCESSES];
+        for entry in &mut live {
+            *entry = reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session)
+                .unwrap();
+        }
+        assert!(
+            reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session,)
+                .is_err()
+        );
+        let (oldest, oldest_slot) = live[0];
+        complete_process(&state, oldest, oldest_slot, 0).unwrap();
+        for _ in MAX_RUNNING_PROCESSES..PROCESS_SLOTS {
+            let (id, slot) =
+                reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session)
+                    .unwrap();
+            complete_process(&state, id, slot, 0).unwrap();
+        }
+        {
+            let arrays = state.arrays.lock().unwrap();
+            assert_eq!(
+                arrays.process_id.iter().filter(|id| **id != 0).count(),
+                PROCESS_SLOTS
+            );
+            assert_eq!(process_running_count(&arrays), MAX_RUNNING_PROCESSES - 1);
+            assert_eq!(oldest_completed_slot(&arrays), Some(oldest_slot));
+        }
+        let (new_id, slot) =
+            reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session).unwrap();
+        assert_eq!(slot, oldest_slot);
+        {
+            let arrays = state.arrays.lock().unwrap();
+            assert!(process_slot(&arrays, oldest.0).is_none());
+            assert_eq!(process_slot(&arrays, new_id.0), Some(slot));
+            assert_eq!(process_running_count(&arrays), MAX_RUNNING_PROCESSES);
+            for (id, slot) in live.into_iter().skip(1) {
+                assert_eq!(process_slot(&arrays, id.0), Some(slot));
+                assert!(process_is_running(&arrays, slot));
+            }
+        }
+        assert!(
+            reserve_process_slot(&state, MAX_RUNNING_PROCESSES, COMMAND_ID_ZERO, &session,)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn process_state_is_derived_from_id_and_result() {
         let mut arrays = process_arrays_new();
 
@@ -922,8 +1149,14 @@ mod tests {
     }
 
     #[test]
-    fn output_buffers_reuse_preallocated_capacity() {
+    fn output_buffers_allocate_on_demand_and_reuse_capacity() {
         let state = process_state_new(1024, 1024);
+        assert!(
+            state
+                .output_stream
+                .iter()
+                .all(|stream| stream.lock().unwrap().capacity() == 0)
+        );
         output_append(&state, 2, false, b"abc");
 
         let before = state.output_stream[output_index(2, false)]
@@ -936,8 +1169,23 @@ mod tests {
             .unwrap()
             .capacity();
 
-        assert_eq!(before, 1024);
-        assert_eq!(after, 1024);
+        assert_eq!(before, 3);
+        assert_eq!(after, before);
+        assert_eq!(
+            state.output_stream[output_index(2, true)]
+                .lock()
+                .unwrap()
+                .capacity(),
+            0
+        );
+        assert_eq!(
+            state.output_stream[output_index(3, false)]
+                .lock()
+                .unwrap()
+                .capacity(),
+            0
+        );
+        assert_eq!(output_totals(&state, 2), (0, 0, false));
     }
 
     #[test]

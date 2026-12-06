@@ -176,7 +176,7 @@ The direct transport:
 - treats `request_id`, `channel`, and `shard_token` as opaque correlation data;
 - keeps MCP file-tool access fixed to the current-directory workspace;
 - stores project context only in the Rivet-owned project-context path: `<git-common-dir>/rivet/context/` for Git workspaces or `<workspace>/.rivet/context/` otherwise;
-- grants linked-worktree Git metadata access to commands launched as `git` and their descendants;
+- grants external linked-worktree Git common-directory access only when the worktree is the startup workspace, the Git layout and reciprocal marker validate, and the command is the registered `git` executable or its descendant; displays that directory in the startup scope;
 - runs native-session child commands under Seatbelt on macOS or bubblewrap on Linux/WSL2;
 - denies child network access by default; `--network` enables child networking without weakening the filesystem sandbox;
 - fails closed when the required sandbox backend is unavailable;

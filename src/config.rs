@@ -12,7 +12,7 @@ use std::{
     sync::OnceLock,
 };
 
-pub const PROCESS_RETENTION_SLOTS: usize = 32;
+pub const PROCESS_RETENTION_SLOTS: usize = 128;
 pub const MAX_RUNNING_PROCESSES: usize = 20;
 pub const MAX_PROCESS_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -51,6 +51,7 @@ static SESSION_CONFIG: OnceLock<Config> = OnceLock::new();
 
 pub struct Config {
     pub root: Root,
+    pub git_common: Option<Root>,
     pub command_name: Vec<String>,
     pub command_executable: Vec<PathBuf>,
     pub env_name: Vec<String>,
@@ -209,6 +210,10 @@ pub fn build_config(
     network: bool,
 ) -> Result<Config, String> {
     let root = root(workspace)?;
+    let git_common = crate::sandbox::startup_git_common(&root.path)
+        .filter(|path| !path.starts_with(&root.path))
+        .map(self::root)
+        .transpose()?;
 
     let mut command_path_grant = Vec::with_capacity(command_path_specs.len());
     for path in command_path_specs {
@@ -270,6 +275,7 @@ pub fn build_config(
 
     Ok(Config {
         root,
+        git_common,
         command_name,
         command_executable,
         env_name,

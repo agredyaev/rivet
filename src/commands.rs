@@ -68,6 +68,7 @@ pub fn admitted(
         &config.root.path,
         &canonical_cwd,
         &config.command_path_grant,
+        config.git_common.as_ref().map(|root| root.path.as_path()),
         config.network,
     )
     .map_err(|error| {

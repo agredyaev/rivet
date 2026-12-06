@@ -46,3 +46,5 @@ For an A/B comparison:
 6. record the exact Git commit and command line beside any published result.
 
 Do not use a local transport or unsandboxed child path to claim production-session performance.
+
+For component-only A/B experiments, use identical release settings and workloads, verify the built revisions (including distinct executable hashes), alternate execution order across repeated trials, and record raw measurements, medians and variability. Report allocation counters separately from actual RSS. Do not retain an optimization without a measured benefit that justifies its implementation cost. A correctness fix needs a regression test, not a speedup.

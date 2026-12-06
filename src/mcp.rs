@@ -6,14 +6,14 @@ use crate::{
     },
     context, filesystem, process, profile,
 };
-use rivet::mcp_wire::decode_client_message;
+use rivet::mcp_wire::{decode_client_message, session_id};
 use rmcp::{
     RoleServer,
     handler::server::router::tool::ToolRouter,
     handler::server::wrapper::Parameters,
     model::{
-        CallToolResult, ClientJsonRpcMessage, ContentBlock, Implementation, ServerCapabilities,
-        ServerConfig,
+        CallToolResult, ClientJsonRpcMessage, ContentBlock, Implementation, RequestMetaObject,
+        ServerCapabilities, ServerConfig,
     },
     schemars::JsonSchema,
     service::serve_directly,
@@ -78,50 +78,54 @@ fn context_result(value: Result<String, context::ContextError>) -> CallToolResul
 
 static FILE_MUTATION: Mutex<()> = Mutex::new(());
 
-fn project_root(project: &str) -> Result<std::path::PathBuf, context::ContextError> {
+fn project_storage(
+    project: &str,
+) -> Result<(cap_std::fs::Dir, &'static str), context::ContextError> {
     let path = std::path::Path::new(project);
-    let (root, relative) =
-        config::root_for(config::session(), path).ok_or_else(|| context::ContextError {
-            code: "INVALID_CONTEXT",
-            message: "project must be an absolute path inside the workspace".into(),
-        })?;
+    let config = config::session();
+    let (root, relative) = config::root_for(config, path).ok_or_else(|| context::ContextError {
+        code: "INVALID_CONTEXT",
+        message: "project must be an absolute path inside the workspace".into(),
+    })?;
     let relative = if relative.as_os_str().is_empty() {
         std::path::Path::new(".")
     } else {
         relative
     };
-    root.dir
-        .open_dir(relative)
+    let project = root
+        .dir
+        .canonicalize(relative)
         .map_err(|_| context::ContextError {
             code: "INVALID_CONTEXT",
             message: "project directory is unavailable or escapes the workspace".into(),
         })?;
-
-    let project = root.path.join(relative);
-    let has_git_marker = |path: &std::path::Path| {
-        let marker = path.join(".git");
-        marker.is_dir() || marker.is_file()
-    };
+    root.dir
+        .open_dir(&project)
+        .map_err(|_| context::ContextError {
+            code: "INVALID_CONTEXT",
+            message: "project directory is unavailable or escapes the workspace".into(),
+        })?;
+    let has_git_marker =
+        |path: &std::path::Path| root.dir.symlink_metadata(path.join(".git")).is_ok();
     if !has_git_marker(&project) {
         let mut ancestor = project.parent();
         while let Some(path) = ancestor {
-            if !path.starts_with(&root.path) {
-                break;
-            }
             if has_git_marker(path) {
                 return Err(context::ContextError {
                     code: "INVALID_CONTEXT",
                     message: "Git project must point to the repository root".into(),
                 });
             }
-            if path == root.path {
-                break;
-            }
             ancestor = path.parent();
         }
     }
 
-    Ok(project)
+    context::resolve(
+        &root.dir,
+        &root.path,
+        &project,
+        config.git_common.as_ref().map(|root| &root.dir),
+    )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -311,8 +315,13 @@ impl Rivet {
     }
 
     #[tool(description = "Submit a registered command and return its managed process ID")]
-    async fn run_command(&self, Parameters(request): Parameters<CommandRequest>) -> CallToolResult {
-        result(process::submit(config::session(), request).await)
+    async fn run_command(
+        &self,
+        Parameters(request): Parameters<CommandRequest>,
+        meta: RequestMetaObject,
+    ) -> CallToolResult {
+        let session_id = session_id(meta.get("openai/session"));
+        result(process::submit(config::session(), request, &session_id).await)
     }
 
     #[tool(
@@ -321,6 +330,7 @@ impl Rivet {
     async fn run_commands(
         &self,
         Parameters(request): Parameters<RunCommandsRequest>,
+        meta: RequestMetaObject,
     ) -> CallToolResult {
         if request.commands.is_empty() || request.commands.len() > MAX_RUNNING_PROCESSES {
             return result(Err(Fault::new(
@@ -331,15 +341,18 @@ impl Rivet {
 
         let batch_started = profile::enabled().then(Instant::now);
         let rss_before_bytes = profile::self_current_rss_bytes();
+        let session_id = session_id(meta.get("openai/session"));
         let mut rows = Vec::with_capacity(request.commands.len());
         for command in request.commands {
-            rows.push(match process::submit(config::session(), command).await {
-                Ok(value) => json!({"ok": true, "result": value}),
-                Err(error) => json!({
-                    "ok": false,
-                    "error": serde_json::to_value(error).expect("serializable error")
-                }),
-            });
+            rows.push(
+                match process::submit(config::session(), command, &session_id).await {
+                    Ok(value) => json!({"ok": true, "result": value}),
+                    Err(error) => json!({
+                        "ok": false,
+                        "error": serde_json::to_value(error).expect("serializable error")
+                    }),
+                },
+            );
         }
 
         profile::event(|| {
@@ -360,15 +373,18 @@ impl Rivet {
     async fn start_process(
         &self,
         Parameters(request): Parameters<CommandRequest>,
+        meta: RequestMetaObject,
     ) -> CallToolResult {
-        result(process::start(config::session(), request).await)
+        let session_id = session_id(meta.get("openai/session"));
+        result(process::start(config::session(), request, &session_id).await)
     }
 
     #[tool(
-        description = "Return one snapshot of all retained running and completed managed processes"
+        description = "Return one snapshot of all retained running and completed processes. Match session_id to current_session_id to identify processes started by the current chat; null means unknown."
     )]
-    fn list_processes(&self) -> CallToolResult {
-        result(Ok(process::list(config::session())))
+    fn list_processes(&self, meta: RequestMetaObject) -> CallToolResult {
+        let session_id = session_id(meta.get("openai/session"));
+        result(Ok(process::list(config::session(), &session_id)))
     }
 
     #[tool(description = "Read bounded captured stdout and stderr for one process")]
@@ -518,8 +534,8 @@ impl Rivet {
     ) -> CallToolResult {
         context_result(
             tokio::task::spawn_blocking(move || {
-                let project = project_root(&request.project)?;
-                context::read(&project, request.generation)
+                let (base, relative) = project_storage(&request.project)?;
+                context::read(&base, relative, request.generation)
             })
             .await
             .unwrap_or_else(|_| {
@@ -540,8 +556,8 @@ impl Rivet {
     ) -> CallToolResult {
         context_result(
             tokio::task::spawn_blocking(move || {
-                let project = project_root(&request.project)?;
-                context::checkpoint(&project, &request.snapshot, &FILE_MUTATION)
+                let (base, relative) = project_storage(&request.project)?;
+                context::checkpoint(&base, relative, &request.snapshot, &FILE_MUTATION)
                     .map(|generation| format!("GEN\t{generation}\n"))
             })
             .await
@@ -619,6 +635,17 @@ mod direct_tests {
         };
         let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         let tools = value["result"]["tools"].as_array().unwrap();
+        for name in [
+            "run_command",
+            "run_commands",
+            "start_process",
+            "list_processes",
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let properties = &tool["inputSchema"]["properties"];
+            assert!(properties.get("meta").is_none());
+            assert!(properties.get("session_id").is_none());
+        }
         assert!(tools.iter().any(|tool| tool["name"] == "run_command"));
         assert!(tools.iter().any(|tool| tool["name"] == "read_files"));
         assert!(tools.iter().any(|tool| tool["name"] == "list_processes"));
@@ -634,6 +661,50 @@ mod direct_tests {
                 .any(|tool| tool["name"] == "list_ready_processes")
         );
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direct_list_processes_uses_request_scoped_session_metadata() {
+        let _root = direct_root();
+        let runtime = Rivet::new();
+        let request = |id, meta: serde_json::Value| {
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "list_processes", "_meta": meta}
+            }))
+            .unwrap()
+        };
+        let a = request(1, json!({"openai/session": "chat-a"}));
+        let b = request(2, json!({"openai/session": "chat-b"}));
+        let (a, b) = tokio::join!(runtime.dispatch_jsonrpc(&a), runtime.dispatch_jsonrpc(&b));
+        for (response, expected) in [(a, "chat-a"), (b, "chat-b")] {
+            let Dispatch::Response(raw) = response.unwrap() else {
+                panic!("list_processes must return a terminal response");
+            };
+            let value: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(
+                value["result"]["structuredContent"]["current_session_id"],
+                expected
+            );
+        }
+        for meta in [json!({}), json!({"openai/session": 7})] {
+            let raw = request(3, meta);
+            let Dispatch::Response(raw) = runtime.dispatch_jsonrpc(&raw).await.unwrap() else {
+                panic!("list_processes must return a terminal response");
+            };
+            let value: Value = serde_json::from_slice(&raw).unwrap();
+            let content = &value["result"]["structuredContent"];
+            assert_eq!(content.get("current_session_id"), Some(&Value::Null));
+        }
+    }
+
+    #[test]
+    fn project_storage_accepts_workspace_root() {
+        let config = crate::config::test_session();
+        let (_, relative) = project_storage(config.root.path.to_str().unwrap()).unwrap();
+        assert_eq!(relative, ".rivet/context");
     }
 
     #[tokio::test]

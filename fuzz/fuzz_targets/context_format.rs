@@ -1,13 +1,11 @@
 #![no_main]
 
-#[path = "../../src/context.rs"]
+#[path = "../../src/context_format.rs"]
 mod context;
 
 use libfuzzer_sys::fuzz_target;
 
-const FRAME_HEADER_BYTES: usize = 26;
-const MAX_CONTEXT_RECORDS: usize = 128;
-const MAX_CONTEXT_TEXT_BYTES: usize = 32 * 1024;
+use context::{FRAME_HEADER_BYTES, MAX_CONTEXT_RECORDS, MAX_CONTEXT_TEXT_BYTES};
 
 fn body_after_gen(snapshot: &str) -> &str {
     snapshot.split_once('\n').map_or("", |(_, body)| body)
@@ -15,7 +13,12 @@ fn body_after_gen(snapshot: &str) -> &str {
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(snapshot) = std::str::from_utf8(data) {
-        if let Ok((expected, frame)) = context::encode_snapshot(snapshot) {
+        let encoded = context::encode_snapshot(snapshot);
+        if let Err(error) = &encoded {
+            assert_eq!(error.code, "INVALID_CONTEXT");
+            assert!(!error.message.is_empty());
+        }
+        if let Ok((expected, frame)) = encoded {
             let record_count =
                 u32::from_le_bytes(frame[18..22].try_into().unwrap()) as usize;
             let text_bytes =
@@ -66,5 +69,8 @@ fuzz_target!(|data: &[u8]| {
     frame[22..26].copy_from_slice(&(text_bytes as u32).to_le_bytes());
 
     let generation = u64::from_le_bytes(frame[6..14].try_into().unwrap());
-    let _ = context::validate_and_format(&frame, generation, record_count, text_bytes);
+    if let Err(error) = context::validate_and_format(&frame, generation, record_count, text_bytes) {
+        assert_eq!(error.code, "STORAGE_ERROR");
+        assert!(!error.message.is_empty());
+    }
 });

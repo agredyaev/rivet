@@ -49,7 +49,7 @@ The MCP caller cannot add executables, command host paths, environment variables
 
 - The current directory is the only workspace root.
 - Rivet filesystem tools use capability-based paths and cannot leave that workspace.
-- Project-context tools require an absolute project root that must remain inside the configured workspace. For a Git project root, Rivet uses `<git-common-dir>/rivet/context/`; for a non-Git project root it uses `<project>/.rivet/context/`. Sibling projects therefore keep separate context histories. In a linked worktree, the Git common directory can be outside the project and workspace directories. This storage path does not become an MCP filesystem root.
+- Project-context tools require an absolute project root that must remain inside the configured workspace. For a Git project root, Rivet uses `<git-common-dir>/rivet/context/`; for a non-Git project root it uses `<project>/.rivet/context/`. Sibling projects therefore keep separate context histories. Git metadata is resolved relative to the workspace capability. The only external context-storage exception is a linked worktree selected as the workspace at startup: Rivet validates the worktree directory layout and reciprocal Git marker, opens its canonical Git common directory, and retains that directory capability. Later metadata changes cannot grant external access. Context storage directories and files reject symlinks; existing context files must be regular files with one hard link. This storage path does not become an MCP filesystem root.
 - Repeatable `--allow-command-path PATH` grants child commands read/write access to exact canonical host paths without adding MCP roots or allowing `cwd` outside the workspace. On macOS, Unix-domain socket connections under those paths are permitted only when `--network` is also granted; offline sessions receive no socket-path network rule.
 - Every child command is OS-sandboxed before execution. There is no unsandboxed command-execution mode.
 - macOS uses `/usr/bin/sandbox-exec` (Seatbelt).
@@ -57,7 +57,7 @@ The MCP caller cannot add executables, command host paths, environment variables
 - If the required sandbox backend is unavailable, session startup fails closed.
 - Child processes may spawn descendants, but descendants inherit the same sandbox.
 - Child network access is disabled by default. `--network` enables it without removing filesystem isolation.
-- When the workspace is a linked Git worktree, commands launched as the registered `git` executable and their descendants receive the narrow Git metadata access required for that worktree.
+- When the startup workspace is a linked Git worktree with an external common directory, commands launched as the registered `git` executable and their descendants receive access to that startup-resolved common directory only. Rivet does not re-resolve external grants during command admission. Review the linked Git common directory shown in the startup scope; the selected workspace and its initial Git configuration are trusted at startup.
 - Sandbox `HOME`, `TMPDIR`, and `CARGO_HOME` are Rivet-owned. Required toolchain locations are exposed according to the platform sandbox rules.
 
 Command registration and the OS sandbox solve different problems: registration controls which top-level executable MCP may request; the sandbox limits what that executable and its descendants can do.

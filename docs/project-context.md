@@ -76,7 +76,7 @@ For a non-Git project:
 <project>/.rivet/context/
 ```
 
-Linked Git worktrees that use the same Git common directory therefore use the same Rivet project-context directory. Sibling projects under one Rivet workspace use different context directories and generation histories.
+Linked Git worktrees that use the same authorized Git common directory share one Rivet project-context directory. Sibling projects under one Rivet workspace use different context directories and generation histories. Metadata for nested projects must resolve within the startup workspace. For a worktree whose common directory is outside that workspace, start Rivet in the worktree itself to authorize its common directory at startup. Changing Git markers after startup does not add external authority. The context binary format and existing generations are unchanged.
 
 The directory contains:
 
