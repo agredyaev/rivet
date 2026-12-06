@@ -145,6 +145,9 @@ fn process_is_completed(arrays: &ProcessArrays, slot: usize) -> bool {
 }
 
 fn process_slot(arrays: &ProcessArrays, id: u64) -> Option<usize> {
+    if id == 0 {
+        return None;
+    }
     arrays
         .process_id
         .iter()
@@ -286,14 +289,13 @@ fn reserve_process_slot(
         .or_else(|| oldest_completed_slot(&arrays))
         .ok_or_else(|| Fault::new("PROCESS_LIMIT", "process registry is full"))?;
 
-    output_reset(state, slot);
-
     let id = arrays.next_id;
     arrays.next_id = arrays
         .next_id
         .checked_add(1)
         .ok_or_else(|| Fault::new("PROCESS_LIMIT", "process IDs exhausted"))?;
 
+    output_reset(state, slot);
     arrays.process_id[slot] = id;
     arrays.process_command[slot] = command;
     arrays.process_session_id[slot] = *session_id;
@@ -414,8 +416,6 @@ async fn spawn_process(
         release_reserved_process(state, id, slot);
         return Err(Fault::new("SPAWN_ERROR", "spawned child has no process ID"));
     };
-    set_process_pgid(state, id, slot, pid);
-
     profile::event(|| {
         json!({
             "event": "process_spawn",
@@ -433,11 +433,12 @@ async fn spawn_process(
 
     if matches!(input_mode, InputMode::Piped) {
         *state.stdin[slot].lock().await = child.stdin.take();
-        state.state_event.send_replace(());
     } else {
         let _ = child.stdin.take();
     }
 
+    // A nonzero pgid publishes the fully initialized process, including stdin.
+    set_process_pgid(state, id, slot, pid);
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
@@ -531,11 +532,11 @@ async fn supervise_process<Stdout, Stderr>(
     }
 
     let output_join_started = profiling.then(Instant::now);
-    let (stdout_first_read_us, stderr_first_read_us) = if final_result == RESULT_TIMED_OUT {
-        outputs.await.unwrap_or((None, None))
+    let output_result = if final_result == RESULT_TIMED_OUT {
+        None
     } else {
         tokio::select! {
-            result = &mut outputs => result.unwrap_or((None, None)),
+            result = &mut outputs => Some(result.unwrap_or((None, None))),
             _ = tokio::time::sleep_until(deadline) => {
                 final_result = RESULT_TIMED_OUT;
                 let terminate_started = profiling.then(Instant::now);
@@ -546,9 +547,13 @@ async fn supervise_process<Stdout, Stderr>(
                         .map(|started| started.elapsed().as_micros())
                         .unwrap_or(0)
                 );
-                outputs.await.unwrap_or((None, None))
+                None
             }
         }
+    };
+    let (stdout_first_read_us, stderr_first_read_us) = match output_result {
+        Some(result) => result,
+        None => finish_timed_out_output(&mut outputs).await,
     };
     let output_join_us = output_join_started
         .as_ref()
@@ -605,6 +610,20 @@ async fn supervise_process<Stdout, Stderr>(
             "children_peak_rss_bytes": profile::children_peak_rss_bytes()
         })
     });
+}
+
+async fn finish_timed_out_output(
+    outputs: &mut tokio::task::JoinHandle<(Option<u64>, Option<u64>)>,
+) -> (Option<u64>, Option<u64>) {
+    match tokio::time::timeout(Duration::from_secs(1), &mut *outputs).await {
+        Ok(result) => result.unwrap_or((None, None)),
+        Err(_) => {
+            outputs.abort();
+            // The drain must be stopped before this slot can be reused.
+            let _ = outputs.await;
+            (None, None)
+        }
+    }
 }
 
 pub async fn submit(
@@ -723,6 +742,16 @@ pub async fn input(
     max: usize,
     timeout_ms: u64,
 ) -> Result<serde_json::Value, Fault> {
+    input_state(runtime_state(), id, text, max, timeout_ms).await
+}
+
+async fn input_state(
+    state: &ProcessState,
+    id: u64,
+    text: &str,
+    max: usize,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, Fault> {
     if text.len() > max {
         return Err(Fault::new(
             "OUTPUT_LIMIT",
@@ -730,8 +759,8 @@ pub async fn input(
         ));
     }
 
-    let state = runtime_state();
     let mut state_event = state.state_event.subscribe();
+    let deadline = TokioInstant::now() + Duration::from_millis(timeout_ms);
     loop {
         let slot = {
             let arrays = state.arrays.lock().unwrap();
@@ -740,8 +769,10 @@ pub async fn input(
             })?
         };
 
-        let mut stdin = state.stdin[slot].lock().await;
-        {
+        let mut stdin = tokio::time::timeout_at(deadline, state.stdin[slot].lock())
+            .await
+            .map_err(|_| Fault::new("COMMAND_TIMEOUT", "process stdin write timed out"))?;
+        let published = {
             let arrays = state.arrays.lock().unwrap();
             if arrays.process_id[slot] != id || !process_is_running(&arrays, slot) {
                 return Err(Fault::new(
@@ -749,27 +780,32 @@ pub async fn input(
                     "process ID is unknown, completed, or was evicted",
                 ));
             }
-        }
+            arrays.process_pgid[slot] != 0
+        };
 
         if let Some(pipe) = stdin.as_mut() {
-            tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
-                pipe.write_all(text.as_bytes()),
-            )
-            .await
-            .map_err(|_| Fault::new("COMMAND_TIMEOUT", "process stdin write timed out"))?
-            .map_err(|error| {
-                Fault::with(
-                    "IO_ERROR",
-                    "process stdin write failed",
-                    json!({"error": error.to_string()}),
-                )
-            })?;
+            tokio::time::timeout_at(deadline, pipe.write_all(text.as_bytes()))
+                .await
+                .map_err(|_| Fault::new("COMMAND_TIMEOUT", "process stdin write timed out"))?
+                .map_err(|error| {
+                    Fault::with(
+                        "IO_ERROR",
+                        "process stdin write failed",
+                        json!({"error": error.to_string()}),
+                    )
+                })?;
             return Ok(json!({"bytes_written": text.len()}));
         }
 
+        if published {
+            return Err(Fault::new("INVALID_REQUEST", "process has no open stdin"));
+        }
         drop(stdin);
-        if state_event.changed().await.is_err() {
+        if tokio::time::timeout_at(deadline, state_event.changed())
+            .await
+            .map_err(|_| Fault::new("COMMAND_TIMEOUT", "process stdin write timed out"))?
+            .is_err()
+        {
             return Err(Fault::new("IO_ERROR", "process state watcher stopped"));
         }
     }
@@ -906,6 +942,63 @@ async fn drain_process_output<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_id_never_matches_an_empty_slot() {
+        let arrays = process_arrays_new();
+        assert_eq!(process_slot(&arrays, 0), None);
+    }
+
+    #[test]
+    fn exhausted_id_does_not_clear_retained_output() {
+        let state = process_state_new(16, 16);
+        for _ in 0..PROCESS_SLOTS {
+            let (id, slot) =
+                reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &EMPTY_SESSION_ID)
+                    .unwrap();
+            output_append(&state, slot, false, b"saved");
+            complete_process(&state, id, slot, 0).unwrap();
+        }
+        state.arrays.lock().unwrap().next_id = u64::MAX;
+        assert!(
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &EMPTY_SESSION_ID,)
+                .is_err()
+        );
+        assert_eq!(output_totals(&state, 0), (5, 0, false));
+    }
+
+    #[tokio::test]
+    async fn stdin_closed_and_unpublished_slots_return_bounded_errors() {
+        let state = process_state_new(16, 16);
+        let (id, slot) =
+            reserve_process_slot(&state, PROCESS_SLOTS, COMMAND_ID_ZERO, &EMPTY_SESSION_ID)
+                .unwrap();
+        // An unpublished reservation cannot make stdin wait without a deadline.
+        let error = input_state(&state, id.0, "x", 16, 10).await.unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["code"],
+            "COMMAND_TIMEOUT"
+        );
+        set_process_pgid(&state, id, slot, 123);
+        let error = input_state(&state, id.0, "x", 16, 10).await.unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["code"],
+            "INVALID_REQUEST"
+        );
+        let _guard = state.stdin[slot].lock().await;
+        let error = input_state(&state, id.0, "x", 16, 10).await.unwrap_err();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["code"],
+            "COMMAND_TIMEOUT"
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_output_is_aborted_before_slot_reuse() {
+        let mut task = tokio::spawn(std::future::pending::<(Option<u64>, Option<u64>)>());
+        assert_eq!(finish_timed_out_output(&mut task).await, (None, None));
+        assert!(task.is_finished());
+    }
 
     #[test]
     fn session_id_survives_completion_and_is_cleared_on_slot_reuse() {

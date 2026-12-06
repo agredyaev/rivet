@@ -76,11 +76,11 @@ Rivet reads the anonymized conversation identifier from the client-provided `par
 
 `read_process_output` accepts `process_id`, optional `stdout_offset`, `stderr_offset`, and `limit`. It returns the current state and the requested stdout/stderr slices. It never waits for state or output changes.
 
-Offsets default to zero. `limit` defaults to 2 MiB and applies separately to each stream; a supplied limit must be positive and at most 2 MiB. `send_process_input` accepts at most 4 MiB of UTF-8 text per call and uses the 2-minute default timeout for the stdin write. Interactive processes use pipes rather than a terminal/PTY.
+Offsets default to zero. `limit` defaults to 2 MiB and applies separately to each stream; a supplied limit must be positive and at most 2 MiB. `send_process_input` accepts at most 4 MiB of UTF-8 text per call and uses the 2-minute default timeout for the entire stdin operation, including waiting for the pipe. A running process without an open stdin returns `INVALID_REQUEST`. Interactive processes use pipes rather than a terminal/PTY.
 
 Process state exists only while the Rivet server is running. The server accepts at most 20 running managed children. The registry retains 128 fixed slots. When all 128 are occupied, the oldest completed process is evicted; running entries are never evicted. Only processes started through Rivet consume registry slots; descendants created by those processes are not counted.
 
-`stop_process` terminates the whole process group and returns after the process reaches completed state. Server shutdown applies the same process-group termination semantics to every running slot.
+`stop_process` terminates the whole process group and returns after the process reaches completed state. Server shutdown applies the same process-group termination semantics to every running slot. On command timeout, Rivet allows up to one additional second to drain output after attempting process-group termination, then cancels any remaining drains before completing the slot. Output received before cancellation remains readable; bytes not read from the pipes are not counted.
 
 ## Files
 

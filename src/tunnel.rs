@@ -156,6 +156,14 @@ async fn validate_transport(http: &reqwest::Client, endpoint: &str) -> Result<()
     }
 }
 
+async fn wait_for_capacity(in_flight: &mut JoinSet<Result<(), String>>) {
+    while in_flight.len() >= MAX_IN_FLIGHT {
+        if let Some(result) = in_flight.join_next().await {
+            report_task(result);
+        }
+    }
+}
+
 async fn poll_loop(http: reqwest::Client, endpoint: String, runtime: Rivet) -> Result<(), String> {
     let mut in_flight = JoinSet::new();
     let mut failures = 0_u32;
@@ -165,11 +173,7 @@ async fn poll_loop(http: reqwest::Client, endpoint: String, runtime: Rivet) -> R
     eprintln!("Tunnel poller started: timeout_ms={POLL_TIMEOUT_MS} max_in_flight={MAX_IN_FLIGHT}");
 
     'poll: loop {
-        while in_flight.len() >= MAX_IN_FLIGHT {
-            if let Some(result) = in_flight.join_next().await {
-                report_task(result);
-            }
-        }
+        wait_for_capacity(&mut in_flight).await;
         while let Some(result) = in_flight.try_join_next() {
             report_task(result);
         }
@@ -318,6 +322,8 @@ async fn poll_loop(http: reqwest::Client, endpoint: String, runtime: Rivet) -> R
         });
 
         for raw in envelope.commands {
+            // Enforce the local limit even if the peer returns more than requested.
+            wait_for_capacity(&mut in_flight).await;
             let raw = raw.get().as_bytes().to_vec();
             let command_http = http.clone();
             let command_endpoint = endpoint.clone();
@@ -959,7 +965,8 @@ mod tests {
                                 .post_bodies
                                 .get("req_retry")
                                 .is_some_and(|attempts| attempts.len() == 2);
-                            let complete = state.post_bodies.len() == 15 && retry_done;
+                            let complete =
+                                state.post_bodies.len() == MAX_IN_FLIGHT + 2 && retry_done;
                             if first {
                                 PollReply::Body
                             } else if complete && !state.injected_http_error {
@@ -1147,7 +1154,7 @@ mod tests {
             "channel": "main",
             "response_timeout": "0s"
         }));
-        for index in 0..13 {
+        for index in 0..MAX_IN_FLIGHT {
             commands.push(serde_json::json!({
                 "request_id": format!("req_{index}"),
                 "shard_token": format!("shard_{index}"),
@@ -1156,8 +1163,34 @@ mod tests {
                 "response_timeout": "5s"
             }));
         }
-        assert_eq!(commands.len(), MAX_IN_FLIGHT);
+        assert_eq!(commands.len(), MAX_IN_FLIGHT + 3);
         serde_json::to_vec(&serde_json::json!({"commands": commands})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_in_flight_limit_applies_to_every_admission() {
+        let mut tasks = JoinSet::new();
+        let mut senders = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT {
+            let (send, receive) = tokio::sync::oneshot::channel::<()>();
+            senders.push(send);
+            tasks.spawn(async move {
+                let _ = receive.await;
+                Ok(())
+            });
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), wait_for_capacity(&mut tasks))
+                .await
+                .is_err()
+        );
+        assert_eq!(tasks.len(), MAX_IN_FLIGHT);
+        senders.pop().unwrap().send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), wait_for_capacity(&mut tasks))
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), MAX_IN_FLIGHT - 1);
+        tasks.shutdown().await;
     }
 
     #[test]
@@ -1308,7 +1341,7 @@ mod tests {
         assert_eq!(state.post_bodies["req_404"].len(), 1);
         assert_eq!(state.shard_tokens["req_404"], ["shard_404"]);
         assert!(!state.post_bodies.contains_key("req_expired"));
-        assert_eq!(state.post_bodies.len(), MAX_IN_FLIGHT - 1);
+        assert_eq!(state.post_bodies.len(), MAX_IN_FLIGHT + 2);
 
         drop(state);
         fs::remove_dir_all(root).unwrap();
